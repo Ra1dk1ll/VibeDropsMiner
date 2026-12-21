@@ -1422,6 +1422,10 @@ class AlertStrip:
         self._expanded = True
         self._rebuild()
 
+    def _collapse(self) -> None:
+        self._expanded = False
+        self._rebuild()
+
     def show(
         self,
         key: str,
@@ -1481,7 +1485,10 @@ class AlertStrip:
         urgent = sum(1 for _key, alert in alerts if alert[4] == self.URGENT)
         shown = max(self.MAX_ROWS, urgent)
         hidden = 0
-        if not self._expanded and len(alerts) > shown:
+        if len(alerts) <= shown:
+            # nothing to fold: the next overflow starts folded again
+            self._expanded = False
+        elif not self._expanded:
             hidden = len(alerts) - shown
             alerts = alerts[:shown]
         for row, (key, (text, action, command, note, _rank)) in enumerate(alerts):
@@ -1511,17 +1518,20 @@ class AlertStrip:
                     command=partial(self._dismissed, key),
                     style="Icon.TButton",
                 ).grid(column=3, row=0, sticky="e", padx=(6, 0))
-        if hidden:
-            # the "+N more" row takes the tint of the row above it
+        if hidden or self._expanded:
+            # "+N more" folds out the rest, "Show fewer" folds them back;
+            # the row takes the tint of the row above it
             last_note = alerts[-1][1][3]
             more = ttk.Frame(
                 frame, style="Note.TFrame" if last_note else "Alert.TFrame",
                 padding=(40, 0, 14, 8),
             )
             more.grid(column=0, row=len(alerts), sticky="ew")
-            ttk.Button(
-                more, text=_("gui", "card", "more").format(amount=hidden), command=self._expand
-            ).grid(column=0, row=0, sticky="w")
+            if hidden:
+                text, command = _("gui", "card", "more").format(amount=hidden), self._expand
+            else:
+                text, command = _("gui", "alerts", "fewer"), self._collapse
+            ttk.Button(more, text=text, command=command).grid(column=0, row=0, sticky="w")
         frame.grid()
 
 
@@ -3412,6 +3422,8 @@ class SettingsPanel:
 
     def _toggle_advanced(self, name: str) -> None:
         setattr(self._settings, name, bool(self._vars[name].get()))  # type: ignore[literal-required]
+        # which campaigns can be mined changes with the next inventory fetch
+        self._manager.setting_changed()
 
     def clear_selection(self) -> None:
         self._priority_list.selection_clear(0, "end")
@@ -3556,6 +3568,8 @@ class SettingsPanel:
             self._priority_list.see("end")
             self._settings.priority.append(game_name)
             self._settings.alter()
+            # saved, but the miners only pick it up on Reload
+            self._manager.setting_changed()
             self.update_priority_choices()
         else:
             # already there, set the selection on it
@@ -3595,6 +3609,8 @@ class SettingsPanel:
         self._settings.priority.pop(idx)
         self._settings.priority.insert(insert_idx, item)
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
 
     @rechecks_alerts
     def priority_delete(self) -> None:
@@ -3604,6 +3620,8 @@ class SettingsPanel:
         self._priority_list.delete(idx)
         del self._settings.priority[idx]
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
         self.update_priority_choices()
 
     def focus_proxy(self) -> None:
@@ -3633,7 +3651,9 @@ class SettingsPanel:
         mode_name: str = self._vars["priority_mode"].get()
         for value, name in self.PRIORITY_MODES.items():
             if mode_name == name:
-                self._settings.priority_mode = value
+                if value is not self._settings.priority_mode:
+                    self._settings.priority_mode = value
+                    self._manager.setting_changed()
                 break
         # the mode decides which campaigns are wanted, and so which need linking
         self._manager.refresh_link_alerts()
@@ -3648,6 +3668,8 @@ class SettingsPanel:
         if game_name not in self._settings.exclude:
             self._settings.exclude.add(game_name)
             self._settings.alter()
+            # saved, but the miners only pick it up on Reload
+            self._manager.setting_changed()
             self.update_excluded_choices()
             # insert it alphabetically
             for i, item in enumerate(self._exclude_list.get(0, "end")):
@@ -3681,6 +3703,8 @@ class SettingsPanel:
             self._exclude_list.delete(idx)
             self._settings.exclude.discard(item)
             self._settings.alter()
+            # saved, but the miners only pick it up on Reload
+            self._manager.setting_changed()
             self.update_excluded_choices()
 
 
@@ -4466,6 +4490,8 @@ class KickTab:
             return
         priority.append(game_name)
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
         self._priority_list.insert("end", game_name)
         self._priority_list.see("end")
         self.update_choices()
@@ -4487,6 +4513,8 @@ class KickTab:
         self._priority_list.see(new_idx)
         priority.insert(new_idx, priority.pop(idx))
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
 
     @rechecks_alerts
     def priority_delete(self) -> None:
@@ -4497,6 +4525,8 @@ class KickTab:
         self._priority_list.delete(idx)
         del self._settings.kick_priority[idx]
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
         self.update_choices()
 
     @rechecks_alerts
@@ -4510,6 +4540,8 @@ class KickTab:
             return
         exclude.add(game_name)
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
         self._exclude_list.delete(0, "end")
         self._exclude_list.insert("end", *sorted(exclude))
         self.update_choices()
@@ -4523,6 +4555,8 @@ class KickTab:
         self._exclude_list.delete(selection[0])
         self._settings.kick_exclude.discard(item)
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
         self.update_choices()
 
 
@@ -4815,13 +4849,14 @@ class GUIManager:
         )
         self.campaign_tabs.frame.grid(column=0, row=0, sticky="w")
         campaigns_header.columnconfigure(1, weight=1)
-        ttk.Button(
+        campaigns_reload = ttk.Button(
             campaigns_header,
             text=_("gui", "settings", "reload"),
             image=self.icons.get("refresh"),  # type: ignore[arg-type]
             compound="left",
             command=self.reload,
-        ).grid(column=2, row=0, sticky="e")
+        )
+        campaigns_reload.grid(column=2, row=0, sticky="e")
         twitch_campaigns = ttk.Frame(campaigns_body)
         kick_campaigns = ttk.Frame(campaigns_body)
         self.campaign_tabs.add(
@@ -4849,7 +4884,7 @@ class GUIManager:
         reload_bar = ttk.Frame(settings_page, style="Panel.TFrame", padding=(18, 12))
         reload_bar.grid(column=1, row=1, columnspan=2, sticky="ew", padx=(7, 0), pady=(12, 0))
         reload_bar.columnconfigure(0, weight=1)
-        reload_label = ttk.Label(
+        self._reload_label = reload_label = ttk.Label(
             reload_bar,
             text=plain(_("gui", "settings", "reload_text")),
             style="PanelMuted.TLabel",
@@ -4857,14 +4892,17 @@ class GUIManager:
         )
         reload_label.grid(column=0, row=0, sticky="w")
         follow_width(reload_label, reload_bar, margin=200)
-        ttk.Button(
+        settings_reload = ttk.Button(
             reload_bar,
             text=_("gui", "settings", "reload"),
-            image=self.icons.get("refresh", "panel"),  # type: ignore[arg-type]
+            image=self.icons.get("refresh"),  # type: ignore[arg-type]
             compound="left",
-            style="Accent.TButton",
             command=self.reload,
-        ).grid(column=1, row=0, sticky="e", padx=(12, 0))
+        )
+        settings_reload.grid(column=1, row=0, sticky="e", padx=(12, 0))
+        # list and mode edits wait for Reload: the buttons light up while some do
+        self._reload_buttons = (campaigns_reload, settings_reload)
+        self._pending_changes = 0
         self.settings = SettingsPanel(
             self, app_column.body, twitch_column.body  # type: ignore[attr-defined]
         )
@@ -5123,6 +5161,33 @@ class GUIManager:
         self.mining_resumed("kick")
         self._twitch.change_state(State.INVENTORY_FETCH)
         self._twitch.kick.reload()
+        self._pending_changes = 0
+        self._update_reload()
+
+    def setting_changed(self) -> None:
+        """
+        A setting the miners only pick up on Reload was changed (a priority or exclude
+        list, the priority mode, an advanced option): count it on the reload bar.
+        """
+        self._pending_changes += 1
+        self._update_reload()
+
+    def _update_reload(self) -> None:
+        pending = self._pending_changes
+        if pending == 0:
+            text = plain(_("gui", "settings", "reload_text"))
+        elif pending == 1:
+            text = _("gui", "settings", "pending_one")
+        else:
+            text = _("gui", "settings", "pending_many").format(count=pending)
+        self._reload_label.configure(
+            text=text, style="Panel.TLabel" if pending else "PanelMuted.TLabel"
+        )
+        for button in self._reload_buttons:
+            button.configure(
+                style="Accent.TButton" if pending else "TButton",
+                image=self.icons.get("refresh", "panel" if pending else "ink"),
+            )
 
     def mining_resumed(self, platform: str) -> None:
         self._idle_logged[platform] = None

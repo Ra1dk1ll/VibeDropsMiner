@@ -234,6 +234,8 @@ class GUISettings(TypedDict):
     exclude: str
     reload: str
     reload_text: str
+    pending_one: str
+    pending_many: str
 
 
 class GUIHelpLinks(TypedDict):
@@ -362,6 +364,7 @@ class GUIAlerts(TypedDict):
     add_twitch: str
     suggest_title: str
     games_more: str
+    fewer: str
 
 
 class GUIMessages(TypedDict):
@@ -554,6 +557,7 @@ default_translation: Translation = {
             "add_twitch": "Add to Twitch list",
             "suggest_title": "Drops on {platform} too",
             "games_more": "{games} and {amount} more",
+            "fewer": "Show fewer",
         },
         "status": {
             "name": "Status",
@@ -706,6 +710,8 @@ default_translation: Translation = {
             "exclude": "Exclude",
             "reload": "Reload",
             "reload_text": "Most changes require a reload to take an immediate effect: ",
+            "pending_one": "1 change isn't applied yet. Press Reload to apply it.",
+            "pending_many": "{count} changes aren't applied yet. Press Reload to apply them.",
         },
         "kick": {
             "account": "Kick Account",
