@@ -221,14 +221,15 @@ def wrap_to(label: ttk.Label, width: int) -> None:
         label.configure(wraplength=width)
 
 
-def rechecks_suggestions(method: abc.Callable[..., _T]) -> abc.Callable[..., _T]:
+def rechecks_alerts(method: abc.Callable[..., _T]) -> abc.Callable[..., _T]:
     """
     After the method changes a priority or exclude list, check the cross-platform
-    suggestions again.
+    suggestions and the "link your account" problems again: both depend on the lists.
     """
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> _T:
         result = method(self, *args, **kwargs)
         self._manager.check_suggestions()
+        self._manager.refresh_link_alerts()
         return result
 
     wrapper.__name__ = method.__name__
@@ -2772,18 +2773,7 @@ class InventoryOverview:
             style="Panel.TLabel",
         ).grid(column=1, row=2, sticky="w", padx=12)
         # Linking status
-        if (
-            not campaign.eligible
-            and campaign.active
-            and campaign.game.name in self._settings.priority
-        ):
-            self._manager.alerts.show(
-                "twitch_link",
-                _("gui", "alerts", "twitch_link").format(game=campaign.game.name),
-                action=_("gui", "alerts", "connect"),
-                command=partial(webopen, campaign.link_url),
-                platform="twitch",
-            )
+        self.refresh_link_alert()
         if campaign.eligible:
             ttk.Label(
                 campaign_frame,
@@ -2866,6 +2856,49 @@ class InventoryOverview:
             self._update_visibility(campaign)
             self._canvas_update()
         self._manager.check_suggestions()
+
+    def _needs_link(self, campaign: DropsCampaign) -> bool:
+        """
+        Whether the campaign is one the miner would mine, but can't until the game account
+        is linked: it's running, has drops left, isn't excluded, and is on the priority list
+        if the priority mode is "priority list only". Campaigns with badges or emotes don't
+        count: whether those are mined depends on a setting, not on the link.
+        """
+        settings = self._settings
+        name = campaign.game.name
+        return (
+            campaign.active
+            and not campaign.finished
+            and not campaign.linked
+            and not campaign.has_badge_or_emote
+            and name not in settings.exclude
+            and (
+                settings.priority_mode is not PriorityMode.PRIORITY_ONLY
+                or name in settings.priority
+            )
+        )
+
+    def refresh_link_alert(self) -> None:
+        """
+        Raise the "link your account" problem for a campaign that needs it, the one highest
+        on the priority list first. Rechecked when the lists or the priority mode change.
+        """
+        priority = self._settings.priority
+        unlinked = [campaign for campaign in self._campaigns if self._needs_link(campaign)]
+        if not unlinked:
+            self._manager.alerts.hide("twitch_link")
+            return
+        campaign = min(
+            unlinked,
+            key=lambda c: priority.index(c.game.name) if c.game.name in priority else MAX_INT,
+        )
+        self._manager.alerts.show(
+            "twitch_link",
+            _("gui", "alerts", "twitch_link").format(game=campaign.game.name),
+            action=_("gui", "alerts", "connect"),
+            command=partial(webopen, campaign.link_url),
+            platform="twitch",
+        )
 
     def clear(self) -> None:
         self._manager.alerts.hide("twitch_link")
@@ -3359,7 +3392,7 @@ class SettingsPanel:
         self.update_excluded_choices()
         self.update_priority_choices()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def priority_add(self) -> None:
         game_name: str = self._priority_entry.get()
         if not game_name:
@@ -3415,7 +3448,7 @@ class SettingsPanel:
         self._settings.priority.insert(insert_idx, item)
         self._settings.alter()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def priority_delete(self) -> None:
         idx: int | None = self._priority_idx()
         if idx is None:
@@ -3425,11 +3458,11 @@ class SettingsPanel:
         self._settings.alter()
         self.update_priority_choices()
 
-    @rechecks_suggestions
     def focus_proxy(self) -> None:
         self._proxy.focus_set()
         self._proxy.icursor("end")
 
+    @rechecks_alerts
     def add_priority_games(self, names: list[str]) -> None:
         """
         Add the games to the end of the Twitch priority list, then reload the Twitch inventory.
@@ -3454,10 +3487,10 @@ class SettingsPanel:
             if mode_name == name:
                 self._settings.priority_mode = value
                 break
-        # the mode decides which Kick campaigns are wanted, and so which need linking
-        self._manager.kick.refresh_link_alert()
+        # the mode decides which campaigns are wanted, and so which need linking
+        self._manager.refresh_link_alerts()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def exclude_add(self) -> None:
         game_name: str = self._exclude_entry.get()
         if not game_name:
@@ -3489,7 +3522,7 @@ class SettingsPanel:
             self._exclude_list.selection_set(existing_idx)
             self._exclude_list.see(existing_idx)
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def exclude_delete(self) -> None:
         selection: tuple[int, ...] = self._exclude_list.curselection()
         if not selection:
@@ -3739,12 +3772,12 @@ class KickTab:
         self.set_login(None)
 
     # GUI callbacks
-    @rechecks_suggestions
+    @rechecks_alerts
     def _toggle_enabled(self) -> None:
         self._manager._twitch.kick.set_enabled(bool(self._vars["enabled"].get()))
         self._update_card_action()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def _toggle_skip_cosmetic(self) -> None:
         self._settings.kick_skip_badges_emotes = bool(self._skip_cosmetic.get())
         self.refilter()
@@ -4263,7 +4296,7 @@ class KickTab:
             values=sorted(self._game_names.difference(self._settings.kick_exclude))
         )
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def priority_add(self) -> None:
         game_name: str = self._priority_entry.get().strip()
         if not game_name:
@@ -4280,7 +4313,6 @@ class KickTab:
         self._priority_list.insert("end", game_name)
         self._priority_list.see("end")
         self.update_choices()
-        self.refresh_link_alert()
 
     def priority_move(self, amount: int) -> None:
         # amount > 0 = up, amount < 0 = down
@@ -4300,7 +4332,7 @@ class KickTab:
         priority.insert(new_idx, priority.pop(idx))
         self._settings.alter()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def priority_delete(self) -> None:
         selection: tuple[int, ...] = self._priority_list.curselection()
         if not selection:
@@ -4310,9 +4342,8 @@ class KickTab:
         del self._settings.kick_priority[idx]
         self._settings.alter()
         self.update_choices()
-        self.refresh_link_alert()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def exclude_add(self) -> None:
         game_name: str = self._exclude_entry.get().strip()
         if not game_name:
@@ -4326,9 +4357,8 @@ class KickTab:
         self._exclude_list.delete(0, "end")
         self._exclude_list.insert("end", *sorted(exclude))
         self.update_choices()
-        self.refresh_link_alert()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def exclude_delete(self) -> None:
         selection: tuple[int, ...] = self._exclude_list.curselection()
         if not selection:
@@ -4338,7 +4368,6 @@ class KickTab:
         self._settings.kick_exclude.discard(item)
         self._settings.alter()
         self.update_choices()
-        self.refresh_link_alert()
 
 
 class HelpTab:
@@ -5057,6 +5086,10 @@ class GUIManager:
 
     def show_app_settings(self) -> None:
         self.nav.select(self.SETTINGS_TAB)
+
+    def refresh_link_alerts(self) -> None:
+        self.inv.refresh_link_alert()
+        self.kick.refresh_link_alert()
 
     def show_proxy_settings(self) -> None:
         self.nav.select(self.SETTINGS_TAB)
