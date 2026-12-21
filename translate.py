@@ -350,7 +350,8 @@ class GUIAlerts(TypedDict):
     kick_idle: str
     login: str
     connect: str
-    show_activity: str
+    retry: str
+    proxy_settings: str
     open_settings: str
     kick_suggest: str
     twitch_suggest: str
@@ -526,7 +527,8 @@ default_translation: Translation = {
             ),
             "login": "Log in",
             "connect": "Connect account",
-            "show_activity": "Show activity",
+            "retry": "Retry now",
+            "proxy_settings": "Proxy settings",
             "open_settings": "Open settings",
             "kick_suggest": (
                 "Kick has drops for {games}, which you have on your Twitch priority list "

@@ -1079,6 +1079,7 @@ class LoginForm:
                 action=_("gui", "alerts", "login"),
                 command=self._confirm.set,
                 platform="twitch",
+                urgent=True,
             )
             await self._manager.coro_unless_closed(self._confirm.wait())
         finally:
@@ -1378,13 +1379,19 @@ class AlertStrip:
     """
     What needs the user, above the scorebug. Problems (logged out, blocked, unlinked)
     sit on a red tint; notes (nothing to mine) on a quiet panel. Hidden while all's well.
+
+    Rows are ranked: first the problems that stopped a platform from mining (urgent),
+    then the other problems, then notes. Urgent rows always show; the rest fold into
+    "+N more" past MAX_ROWS, so a lesser row never hides a more serious one.
     """
+    URGENT, PROBLEM, NOTE = range(3)
+
     def __init__(self, manager: GUIManager, master: ttk.Widget):
         self._manager = manager
         self.frame = ttk.Frame(master)
         self.frame.columnconfigure(0, weight=1)
         self._alerts: dict[
-            str, tuple[str, str | None, abc.Callable[[], Any] | None, bool]
+            str, tuple[str, str | None, abc.Callable[[], Any] | None, bool, int]
         ] = {}
         self._expanded: bool = False
         self._dismiss: dict[str, abc.Callable[[], Any]] = {}
@@ -1404,9 +1411,11 @@ class AlertStrip:
         command: abc.Callable[[], Any] | None = None,
         platform: str = '',
         note: bool = False,
+        urgent: bool = False,
         dismiss: abc.Callable[[], Any] | None = None,
     ) -> None:
-        alert = (text, action, command, note)
+        rank = self.NOTE if note else self.URGENT if urgent else self.PROBLEM
+        alert = (text, action, command, note, rank)
         previous = self._alerts.get(key)
         self._alerts[key] = alert
         had_dismiss = key in self._dismiss
@@ -1446,13 +1455,16 @@ class AlertStrip:
             frame.grid_remove()
             return
         icons = self._manager.icons
-        # problems first, then notes; only the first few, so the overview keeps its shape
-        alerts = sorted(self._alerts.items(), key=lambda item: item[1][3])
+        # most serious first (the sort is stable, so equal ranks keep their arrival order);
+        # only the first few, so the overview keeps its shape, but never an urgent one folded
+        alerts = sorted(self._alerts.items(), key=lambda item: item[1][4])
+        urgent = sum(1 for _key, alert in alerts if alert[4] == self.URGENT)
+        shown = max(self.MAX_ROWS, urgent)
         hidden = 0
-        if not self._expanded and len(alerts) > self.MAX_ROWS:
-            hidden = len(alerts) - self.MAX_ROWS
-            alerts = alerts[:self.MAX_ROWS]
-        for row, (key, (text, action, command, note)) in enumerate(alerts):
+        if not self._expanded and len(alerts) > shown:
+            hidden = len(alerts) - shown
+            alerts = alerts[:shown]
+        for row, (key, (text, action, command, note, _rank)) in enumerate(alerts):
             kind = "Note" if note else "Alert"
             line = ttk.Frame(frame, style=f"{kind}.TFrame", padding=(14, 8))
             line.grid(column=0, row=row, sticky="ew", pady=(0 if row == 0 else 2, 0))
@@ -3414,6 +3426,10 @@ class SettingsPanel:
         self.update_priority_choices()
 
     @rechecks_suggestions
+    def focus_proxy(self) -> None:
+        self._proxy.focus_set()
+        self._proxy.icursor("end")
+
     def add_priority_games(self, names: list[str]) -> None:
         """
         Add the games to the end of the Twitch priority list, then reload the Twitch inventory.
@@ -3786,16 +3802,26 @@ class KickTab:
                 action=_("gui", "kick", "login_browser"),
                 command=self._browser_login,
                 platform="kick",
+                urgent=True,
             )
         else:
             alerts.hide("kick_login")
         if text == _("gui", "kick", "error"):
+            if self.blocked and self._manager._twitch.settings.proxy:
+                # a proxy is one of the usual causes of a Cloudflare block: offer to change it
+                action = _("gui", "alerts", "proxy_settings")
+                command = self._manager.show_proxy_settings
+            else:
+                # the miner waits before it tries again; this skips the wait
+                action = _("gui", "alerts", "retry")
+                command = self._manager._twitch.kick.wake
             alerts.show(
                 "kick_error",
                 _("gui", "alerts", "kick_cloudflare" if self.blocked else "kick_error"),
-                action=_("gui", "alerts", "show_activity"),
-                command=self._manager.show_activity,
+                action=action,
+                command=command,
                 platform="kick",
+                urgent=True,
             )
         else:
             self.blocked = False
@@ -4452,6 +4478,7 @@ class GUIManager:
         self._twitch: Twitch = twitch
         self._poll_task: asyncio.Task[NoReturn] | None = None
         self._close_requested = asyncio.Event()
+        self._retry_requested = asyncio.Event()
         load_bundled_fonts()
         self._root = root = Tk(className=WINDOW_TITLE)
         # withdraw immediately to prevent the window from flashing
@@ -5009,14 +5036,37 @@ class GUIManager:
                     ),
                 )
 
-    def show_activity(self) -> None:
-        self.nav.select(self.OVERVIEW_TAB)
-
     def show_help(self) -> None:
         self.nav.select(self.HELP_TAB)
 
     def show_app_settings(self) -> None:
         self.nav.select(self.SETTINGS_TAB)
+
+    def show_proxy_settings(self) -> None:
+        self.nav.select(self.SETTINGS_TAB)
+        self.settings.focus_proxy()
+
+    def retry_now(self) -> None:
+        """
+        Cut short the wait before the Twitch miner's next connection attempt.
+        """
+        self._retry_requested.set()
+
+    async def wait_before_retry(self, delay: float) -> None:
+        """
+        Wait `delay` seconds before a request is tried again, ending early if the window
+        closes or the user asks to retry now.
+        """
+        self._retry_requested.clear()
+        waits = [
+            asyncio.ensure_future(self._close_requested.wait()),
+            asyncio.ensure_future(self._retry_requested.wait()),
+        ]
+        try:
+            await asyncio.wait(waits, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in waits:
+                task.cancel()
 
     @staticmethod
     def _starts_like(message: str, template: str) -> bool:
@@ -5053,9 +5103,10 @@ class GUIManager:
             self.alerts.show(
                 "twitch_connection",
                 _("gui", "alerts", "twitch_connection"),
-                action=_("gui", "alerts", "show_activity"),
-                command=self.show_activity,
+                action=_("gui", "alerts", "retry"),
+                command=self.retry_now,
                 platform="twitch",
+                urgent=True,
             )
             self.twitch_card.set_chip("error")
         elif message in (_("status", "no_campaign"), _("status", "no_channel")):

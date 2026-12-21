@@ -1394,8 +1394,8 @@ class Twitch:
             finally:
                 if response is not None:
                     response.release()
-            with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self.gui.wait_until_closed(), timeout=delay)
+            # ends early if the window closes, or the user presses "Retry now"
+            await self.gui.wait_before_retry(delay)
 
     @overload
     async def gql_request(self, ops: GQLOperation) -> JsonType:
