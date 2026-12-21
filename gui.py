@@ -37,7 +37,7 @@ if sys.platform == "darwin":
 
 from translate import _
 from cache import ImageCache
-from exceptions import MinerException, ExitRequest
+from exceptions import ExitRequest
 from utils import resource_path, set_root_icon, webopen, task_wrapper, Game, _T
 from constants import (
     MAX_INT,
@@ -221,14 +221,15 @@ def wrap_to(label: ttk.Label, width: int) -> None:
         label.configure(wraplength=width)
 
 
-def rechecks_suggestions(method: abc.Callable[..., _T]) -> abc.Callable[..., _T]:
+def rechecks_alerts(method: abc.Callable[..., _T]) -> abc.Callable[..., _T]:
     """
     After the method changes a priority or exclude list, check the cross-platform
-    suggestions again.
+    suggestions and the "link your account" problems again: both depend on the lists.
     """
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> _T:
         result = method(self, *args, **kwargs)
         self._manager.check_suggestions()
+        self._manager.refresh_link_alerts()
         return result
 
     wrapper.__name__ = method.__name__
@@ -1079,6 +1080,7 @@ class LoginForm:
                 action=_("gui", "alerts", "login"),
                 command=self._confirm.set,
                 platform="twitch",
+                urgent=True,
             )
             await self._manager.coro_unless_closed(self._confirm.wait())
         finally:
@@ -1218,6 +1220,17 @@ class Scorebug:
         if changed and self._pending is None:
             # coalesce several updates into a single redraw
             self._pending = self.canvas.after_idle(self.redraw)
+        if changed and self.TRAY_FIELDS.intersection(fields):
+            # the tray shows the same state, for when the window is hidden
+            tray = getattr(self._manager, "tray", None)
+            if tray is not None:
+                tray.refresh()
+
+    # what the tray shows: not the clock, which would rewrite the tooltip every second
+    TRAY_FIELDS = frozenset(("chip", "enabled", "score", "percent"))
+
+    def side(self, platform: str) -> _Side:
+        return self._sides[platform]
 
     def _clock_width(self, text: str, font: Font) -> int:
         digit = max(font.measure(d) for d in "0123456789")
@@ -1378,13 +1391,19 @@ class AlertStrip:
     """
     What needs the user, above the scorebug. Problems (logged out, blocked, unlinked)
     sit on a red tint; notes (nothing to mine) on a quiet panel. Hidden while all's well.
+
+    Rows are ranked: first the problems that stopped a platform from mining (urgent),
+    then the other problems, then notes. Urgent rows always show; the rest fold into
+    "+N more" past MAX_ROWS, so a lesser row never hides a more serious one.
     """
+    URGENT, PROBLEM, NOTE = range(3)
+
     def __init__(self, manager: GUIManager, master: ttk.Widget):
         self._manager = manager
         self.frame = ttk.Frame(master)
         self.frame.columnconfigure(0, weight=1)
         self._alerts: dict[
-            str, tuple[str, str | None, abc.Callable[[], Any] | None, bool]
+            str, tuple[str, str | None, abc.Callable[[], Any] | None, bool, int]
         ] = {}
         self._expanded: bool = False
         self._dismiss: dict[str, abc.Callable[[], Any]] = {}
@@ -1404,9 +1423,11 @@ class AlertStrip:
         command: abc.Callable[[], Any] | None = None,
         platform: str = '',
         note: bool = False,
+        urgent: bool = False,
         dismiss: abc.Callable[[], Any] | None = None,
     ) -> None:
-        alert = (text, action, command, note)
+        rank = self.NOTE if note else self.URGENT if urgent else self.PROBLEM
+        alert = (text, action, command, note, rank)
         previous = self._alerts.get(key)
         self._alerts[key] = alert
         had_dismiss = key in self._dismiss
@@ -1446,13 +1467,16 @@ class AlertStrip:
             frame.grid_remove()
             return
         icons = self._manager.icons
-        # problems first, then notes; only the first few, so the overview keeps its shape
-        alerts = sorted(self._alerts.items(), key=lambda item: item[1][3])
+        # most serious first (the sort is stable, so equal ranks keep their arrival order);
+        # only the first few, so the overview keeps its shape, but never an urgent one folded
+        alerts = sorted(self._alerts.items(), key=lambda item: item[1][4])
+        urgent = sum(1 for _key, alert in alerts if alert[4] == self.URGENT)
+        shown = max(self.MAX_ROWS, urgent)
         hidden = 0
-        if not self._expanded and len(alerts) > self.MAX_ROWS:
-            hidden = len(alerts) - self.MAX_ROWS
-            alerts = alerts[:self.MAX_ROWS]
-        for row, (key, (text, action, command, note)) in enumerate(alerts):
+        if not self._expanded and len(alerts) > shown:
+            hidden = len(alerts) - shown
+            alerts = alerts[:shown]
+        for row, (key, (text, action, command, note, _rank)) in enumerate(alerts):
             kind = "Note" if note else "Alert"
             line = ttk.Frame(frame, style=f"{kind}.TFrame", padding=(14, 8))
             line.grid(column=0, row=row, sticky="ew", pady=(0 if row == 0 else 2, 0))
@@ -2332,6 +2356,8 @@ class TrayIcon:
             "maint": Image_module.open(resource_path("icons/maint.ico")),
         }
         self._icon_state: str = "pickaxe"
+        self._title: str = self.TITLE
+        self._stopped: bool = False
         self._button = ttk.Button(master, command=self.minimize, text=_("gui", "tray", "minimize"))
 
         # Hides Tray button for macOS
@@ -2343,40 +2369,70 @@ class TrayIcon:
         for icon_image in self._icon_images.values():
             icon_image.close()
 
-    def _shorten(self, text: str, by_len: int, min_len: int) -> str:
-        if (text_len := len(text)) <= min_len + 3 or by_len <= 0:
-            # cannot shorten
-            return text
-        return text[:-min(by_len + 3, text_len - min_len)] + "..."
+    # the tray icon each scorebug chip asks for, and which one wins when the two platforms
+    # differ: anything needing the user first, then mining, then busy, then idle
+    CHIP_ICONS = {"login": "error", "error": "error", "mining": "active", "busy": "maint"}
+    ICON_RANK = ("error", "active", "maint", "idle")
+    MAX_TITLE = 127  # Windows cuts tray tooltips at 128 characters
+    MAX_GAME = 28
 
-    def get_title(self, drop: TimedDrop | None) -> str:
-        if drop is None:
-            return self.TITLE
-        campaign = drop.campaign
-        title_parts: list[str] = [
-            f"{self.TITLE}\n",
-            f"{campaign.game.name}\n",
-            drop.rewards_text(),
-            f" {drop.progress:.1%} ({campaign.claimed_drops}/{campaign.total_drops})"
-        ]
-        min_len: int = 30
-        max_len: int = 127
-        missing_len = len(''.join(title_parts)) - max_len
-        if missing_len > 0:
-            # try shortening the reward text
-            title_parts[2] = self._shorten(title_parts[2], missing_len, min_len)
-            missing_len = len(''.join(title_parts)) - max_len
-        if missing_len > 0:
-            # try shortening the game name
-            title_parts[1] = self._shorten(title_parts[1], missing_len, min_len)
-            missing_len = len(''.join(title_parts)) - max_len
-        if missing_len > 0:
-            raise MinerException(f"Title couldn't be shortened: {''.join(title_parts)}")
-        return ''.join(title_parts)
+    def _platform_line(self, platform: str) -> tuple[str, str | None]:
+        """
+        One platform's line in the tooltip, and the tray icon it asks for (None if it's off).
+        Taken from the scorebug, so the tray never says something the window doesn't.
+        """
+        side = self._manager.scorebug.side(platform)
+        chip = side["chip"] if side["enabled"] else "off"
+        if chip == "mining":
+            card = getattr(self._manager, f"{platform}_card", None)
+            game = card.game_var.get() if card is not None else ''
+            if len(game) > self.MAX_GAME:
+                game = game[:self.MAX_GAME - 3].rstrip() + "..."
+            detail = " · ".join(part for part in (game, side["score"], side["percent"]) if part)
+        else:
+            detail = _("gui", "chip", chip)
+        icon = None if chip == "off" else self.CHIP_ICONS.get(chip, "idle")
+        return f"{side['name']}: {detail}", icon
+
+    def refresh(self) -> None:
+        """
+        Show both platforms in the tray: the icon for whichever needs attention most,
+        and a line for each in the tooltip.
+        """
+        if self._stopped or getattr(self._manager, "kick_card", None) is None:
+            # the miner has stopped, or the window is still being built
+            return
+        lines = [self.TITLE]
+        icons: list[str] = []
+        for platform in ("twitch", "kick"):
+            line, icon = self._platform_line(platform)
+            lines.append(line)
+            if icon is not None:
+                icons.append(icon)
+        state = min(icons, key=self.ICON_RANK.index) if icons else "idle"
+        title = "\n".join(lines)[:self.MAX_TITLE]
+        if state != self._icon_state:
+            self._icon_state = state
+            if self.icon is not None:
+                self.icon.icon = self._icon_images[state]
+        if title != self._title:
+            self._title = title
+            if self.icon is not None:
+                self.icon.title = title
+
+    def show_stopped(self) -> None:
+        """
+        The miner stopped on its own (a fatal error): the error icon, for good.
+        """
+        self._stopped = True
+        self._icon_state = "error"
+        self._title = f"{self.TITLE}\n{_('gui', 'status', 'terminated')}"
+        if self.icon is not None:
+            self.icon.icon = self._icon_images["error"]
+            self.icon.title = self._title
 
     def _start(self):
         loop = asyncio.get_running_loop()
-        drop = self._manager.progress._drop
 
         # we need this because tray icon lives in a separate thread
         def bridge(func):
@@ -2388,7 +2444,7 @@ class TrayIcon:
             pystray.MenuItem(_("gui", "tray", "quit"), bridge(self.quit)),
         )
         self.icon = pystray.Icon(
-            "twitch_miner", self._icon_images[self._icon_state], self.get_title(drop), menu
+            "twitch_miner", self._icon_images[self._icon_state], self._title, menu
         )
         # self.icon.run_detached()
         loop.run_in_executor(None, self.icon.run)
@@ -2433,16 +2489,6 @@ class TrayIcon:
             return asyncio.create_task(notifier())
         return None
 
-    def update_title(self, drop: TimedDrop | None):
-        if self.icon is not None:
-            self.icon.title = self.get_title(drop)
-
-    def change_icon(self, state: str):
-        if state not in self._icon_images:
-            raise ValueError("Invalid icon state")
-        self._icon_state = state
-        if self.icon is not None:
-            self.icon.icon = self._icon_images[state]
 
 
 class CampaignDisplay(TypedDict):
@@ -2760,18 +2806,7 @@ class InventoryOverview:
             style="Panel.TLabel",
         ).grid(column=1, row=2, sticky="w", padx=12)
         # Linking status
-        if (
-            not campaign.eligible
-            and campaign.active
-            and campaign.game.name in self._settings.priority
-        ):
-            self._manager.alerts.show(
-                "twitch_link",
-                _("gui", "alerts", "twitch_link").format(game=campaign.game.name),
-                action=_("gui", "alerts", "connect"),
-                command=partial(webopen, campaign.link_url),
-                platform="twitch",
-            )
+        self.refresh_link_alert()
         if campaign.eligible:
             ttk.Label(
                 campaign_frame,
@@ -2854,6 +2889,49 @@ class InventoryOverview:
             self._update_visibility(campaign)
             self._canvas_update()
         self._manager.check_suggestions()
+
+    def _needs_link(self, campaign: DropsCampaign) -> bool:
+        """
+        Whether the campaign is one the miner would mine, but can't until the game account
+        is linked: it's running, has drops left, isn't excluded, and is on the priority list
+        if the priority mode is "priority list only". Campaigns with badges or emotes don't
+        count: whether those are mined depends on a setting, not on the link.
+        """
+        settings = self._settings
+        name = campaign.game.name
+        return (
+            campaign.active
+            and not campaign.finished
+            and not campaign.linked
+            and not campaign.has_badge_or_emote
+            and name not in settings.exclude
+            and (
+                settings.priority_mode is not PriorityMode.PRIORITY_ONLY
+                or name in settings.priority
+            )
+        )
+
+    def refresh_link_alert(self) -> None:
+        """
+        Raise the "link your account" problem for a campaign that needs it, the one highest
+        on the priority list first. Rechecked when the lists or the priority mode change.
+        """
+        priority = self._settings.priority
+        unlinked = [campaign for campaign in self._campaigns if self._needs_link(campaign)]
+        if not unlinked:
+            self._manager.alerts.hide("twitch_link")
+            return
+        campaign = min(
+            unlinked,
+            key=lambda c: priority.index(c.game.name) if c.game.name in priority else MAX_INT,
+        )
+        self._manager.alerts.show(
+            "twitch_link",
+            _("gui", "alerts", "twitch_link").format(game=campaign.game.name),
+            action=_("gui", "alerts", "connect"),
+            command=partial(webopen, campaign.link_url),
+            platform="twitch",
+        )
 
     def clear(self) -> None:
         self._manager.alerts.hide("twitch_link")
@@ -3347,7 +3425,7 @@ class SettingsPanel:
         self.update_excluded_choices()
         self.update_priority_choices()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def priority_add(self) -> None:
         game_name: str = self._priority_entry.get()
         if not game_name:
@@ -3403,7 +3481,7 @@ class SettingsPanel:
         self._settings.priority.insert(insert_idx, item)
         self._settings.alter()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def priority_delete(self) -> None:
         idx: int | None = self._priority_idx()
         if idx is None:
@@ -3413,7 +3491,11 @@ class SettingsPanel:
         self._settings.alter()
         self.update_priority_choices()
 
-    @rechecks_suggestions
+    def focus_proxy(self) -> None:
+        self._proxy.focus_set()
+        self._proxy.icursor("end")
+
+    @rechecks_alerts
     def add_priority_games(self, names: list[str]) -> None:
         """
         Add the games to the end of the Twitch priority list, then reload the Twitch inventory.
@@ -3438,8 +3520,10 @@ class SettingsPanel:
             if mode_name == name:
                 self._settings.priority_mode = value
                 break
+        # the mode decides which campaigns are wanted, and so which need linking
+        self._manager.refresh_link_alerts()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def exclude_add(self) -> None:
         game_name: str = self._exclude_entry.get()
         if not game_name:
@@ -3471,7 +3555,7 @@ class SettingsPanel:
             self._exclude_list.selection_set(existing_idx)
             self._exclude_list.see(existing_idx)
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def exclude_delete(self) -> None:
         selection: tuple[int, ...] = self._exclude_list.curselection()
         if not selection:
@@ -3721,12 +3805,12 @@ class KickTab:
         self.set_login(None)
 
     # GUI callbacks
-    @rechecks_suggestions
+    @rechecks_alerts
     def _toggle_enabled(self) -> None:
         self._manager._twitch.kick.set_enabled(bool(self._vars["enabled"].get()))
         self._update_card_action()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def _toggle_skip_cosmetic(self) -> None:
         self._settings.kick_skip_badges_emotes = bool(self._skip_cosmetic.get())
         self.refilter()
@@ -3786,16 +3870,26 @@ class KickTab:
                 action=_("gui", "kick", "login_browser"),
                 command=self._browser_login,
                 platform="kick",
+                urgent=True,
             )
         else:
             alerts.hide("kick_login")
         if text == _("gui", "kick", "error"):
+            if self.blocked and self._manager._twitch.settings.proxy:
+                # a proxy is one of the usual causes of a Cloudflare block: offer to change it
+                action = _("gui", "alerts", "proxy_settings")
+                command = self._manager.show_proxy_settings
+            else:
+                # the miner waits before it tries again; this skips the wait
+                action = _("gui", "alerts", "retry")
+                command = self._manager._twitch.kick.wake
             alerts.show(
                 "kick_error",
                 _("gui", "alerts", "kick_cloudflare" if self.blocked else "kick_error"),
-                action=_("gui", "alerts", "show_activity"),
-                command=self._manager.show_activity,
+                action=action,
+                command=command,
                 platform="kick",
+                urgent=True,
             )
         else:
             self.blocked = False
@@ -4089,9 +4183,7 @@ class KickTab:
     def set_campaigns(self, campaigns: abc.Iterable[KickCampaign]) -> None:
         campaigns = self._all_campaigns = list(campaigns)
         self._manager.check_suggestions()
-        # problems are about every campaign, not just the ones the filters show
-        needs_link = next((campaign for campaign in campaigns if campaign.needs_link), None)
-        self._update_link_alert(needs_link)
+        self.refresh_link_alert()
         self._game_names.update(campaign.game.name for campaign in campaigns)
         self.update_choices()
         visible = [campaign for campaign in campaigns if self._visible(campaign)]
@@ -4195,6 +4287,18 @@ class KickTab:
             )
             self._empty.place(in_=self._scroll.canvas, relx=0.5, rely=0.4, anchor="center")
 
+    def refresh_link_alert(self) -> None:
+        """
+        Raise the "connect your account" problem for a campaign that needs one, but only
+        for a campaign the miner wants to mine: an excluded, unlisted or finished one
+        isn't a problem. Rechecked when the Kick lists or the priority mode change.
+        """
+        kick = self._manager._twitch.kick
+        needs_link = next(
+            (c for c in self._all_campaigns if c.needs_link and kick.wants(c)), None
+        )
+        self._update_link_alert(needs_link)
+
     def _update_link_alert(self, needs_link: KickCampaign | None) -> None:
         alerts = self._manager.alerts
         if needs_link is not None:
@@ -4225,7 +4329,7 @@ class KickTab:
             values=sorted(self._game_names.difference(self._settings.kick_exclude))
         )
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def priority_add(self) -> None:
         game_name: str = self._priority_entry.get().strip()
         if not game_name:
@@ -4261,7 +4365,7 @@ class KickTab:
         priority.insert(new_idx, priority.pop(idx))
         self._settings.alter()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def priority_delete(self) -> None:
         selection: tuple[int, ...] = self._priority_list.curselection()
         if not selection:
@@ -4272,7 +4376,7 @@ class KickTab:
         self._settings.alter()
         self.update_choices()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def exclude_add(self) -> None:
         game_name: str = self._exclude_entry.get().strip()
         if not game_name:
@@ -4287,7 +4391,7 @@ class KickTab:
         self._exclude_list.insert("end", *sorted(exclude))
         self.update_choices()
 
-    @rechecks_suggestions
+    @rechecks_alerts
     def exclude_delete(self) -> None:
         selection: tuple[int, ...] = self._exclude_list.curselection()
         if not selection:
@@ -4452,6 +4556,7 @@ class GUIManager:
         self._twitch: Twitch = twitch
         self._poll_task: asyncio.Task[NoReturn] | None = None
         self._close_requested = asyncio.Event()
+        self._retry_requested = asyncio.Event()
         load_bundled_fonts()
         self._root = root = Tk(className=WINDOW_TITLE)
         # withdraw immediately to prevent the window from flashing
@@ -4912,11 +5017,10 @@ class GUIManager:
             self.twitch_card.set_chip(None)
         self.progress.display(drop, countdown=countdown, subone=subone)  # main tab
         # inventory overview is updated from within drops themselves via change events
-        self.tray.update_title(drop)  # tray
+        # (the tray follows the scorebug)
 
     def clear_drop(self):
         self.progress.display(None)
-        self.tray.update_title(None)
 
     def _select_page(self, index: int, event: tk.Event[tk.Misc] | None = None) -> None:
         self.nav.select(index)
@@ -5009,14 +5113,41 @@ class GUIManager:
                     ),
                 )
 
-    def show_activity(self) -> None:
-        self.nav.select(self.OVERVIEW_TAB)
-
     def show_help(self) -> None:
         self.nav.select(self.HELP_TAB)
 
     def show_app_settings(self) -> None:
         self.nav.select(self.SETTINGS_TAB)
+
+    def refresh_link_alerts(self) -> None:
+        self.inv.refresh_link_alert()
+        self.kick.refresh_link_alert()
+
+    def show_proxy_settings(self) -> None:
+        self.nav.select(self.SETTINGS_TAB)
+        self.settings.focus_proxy()
+
+    def retry_now(self) -> None:
+        """
+        Cut short the wait before the Twitch miner's next connection attempt.
+        """
+        self._retry_requested.set()
+
+    async def wait_before_retry(self, delay: float) -> None:
+        """
+        Wait `delay` seconds before a request is tried again, ending early if the window
+        closes or the user asks to retry now.
+        """
+        self._retry_requested.clear()
+        waits = [
+            asyncio.ensure_future(self._close_requested.wait()),
+            asyncio.ensure_future(self._retry_requested.wait()),
+        ]
+        try:
+            await asyncio.wait(waits, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in waits:
+                task.cancel()
 
     @staticmethod
     def _starts_like(message: str, template: str) -> bool:
@@ -5053,9 +5184,10 @@ class GUIManager:
             self.alerts.show(
                 "twitch_connection",
                 _("gui", "alerts", "twitch_connection"),
-                action=_("gui", "alerts", "show_activity"),
-                command=self.show_activity,
+                action=_("gui", "alerts", "retry"),
+                command=self.retry_now,
                 platform="twitch",
+                urgent=True,
             )
             self.twitch_card.set_chip("error")
         elif message in (_("status", "no_campaign"), _("status", "no_channel")):
