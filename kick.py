@@ -1050,28 +1050,34 @@ class KickMiner:
                     if campaign.needs_link:
                         break
 
+    def wants(self, campaign: KickCampaign) -> bool:
+        """
+        Whether the settings say to mine this campaign, leaving aside whether it needs
+        a game account connected first: it's running, has a drop left to earn, isn't
+        excluded or skipped, and is on the priority list if the mode asks for that.
+        """
+        settings = self._settings
+        name = _norm(campaign.game.name)
+        if settings.priority_mode is PriorityMode.PRIORITY_ONLY and name not in {
+            _norm(game) for game in settings.kick_priority
+        }:
+            return False
+        return (
+            campaign.active
+            and any(reward.can_earn for reward in campaign.rewards)
+            and not (settings.kick_skip_badges_emotes and campaign.badges_emotes_only)
+            and name not in {_norm(game) for game in settings.kick_exclude}
+        )
+
     def wanted_campaigns(self) -> list[KickCampaign]:
-        priority: list[str] = self._settings.kick_priority
-        exclude: set[str] = self._settings.kick_exclude
         priority_mode: PriorityMode = self._settings.priority_mode
-        priority_only = priority_mode is PriorityMode.PRIORITY_ONLY
-        priority_names = [_norm(name) for name in priority]
-        exclude_names = {_norm(name) for name in exclude}
+        priority_names = [_norm(name) for name in self._settings.kick_priority]
 
         def priority_key(campaign: KickCampaign) -> int:
             name = _norm(campaign.game.name)
             return priority_names.index(name) if name in priority_names else MAX_INT
 
-        skip_cosmetic: bool = self._settings.kick_skip_badges_emotes
-        campaigns = [
-            c for c in self.campaigns
-            if (
-                c.can_earn()
-                and not (skip_cosmetic and c.badges_emotes_only)
-                and _norm(c.game.name) not in exclude_names
-                and (not priority_only or _norm(c.game.name) in priority_names)
-            )
-        ]
+        campaigns = [c for c in self.campaigns if c.can_earn() and self.wants(c)]
         if priority_mode is PriorityMode.ENDING_SOONEST:
             campaigns.sort(key=lambda c: c.ends_at)
         elif priority_mode is PriorityMode.LOW_AVBL_FIRST:

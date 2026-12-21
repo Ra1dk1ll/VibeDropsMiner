@@ -3454,6 +3454,8 @@ class SettingsPanel:
             if mode_name == name:
                 self._settings.priority_mode = value
                 break
+        # the mode decides which Kick campaigns are wanted, and so which need linking
+        self._manager.kick.refresh_link_alert()
 
     @rechecks_suggestions
     def exclude_add(self) -> None:
@@ -4115,9 +4117,7 @@ class KickTab:
     def set_campaigns(self, campaigns: abc.Iterable[KickCampaign]) -> None:
         campaigns = self._all_campaigns = list(campaigns)
         self._manager.check_suggestions()
-        # problems are about every campaign, not just the ones the filters show
-        needs_link = next((campaign for campaign in campaigns if campaign.needs_link), None)
-        self._update_link_alert(needs_link)
+        self.refresh_link_alert()
         self._game_names.update(campaign.game.name for campaign in campaigns)
         self.update_choices()
         visible = [campaign for campaign in campaigns if self._visible(campaign)]
@@ -4221,6 +4221,18 @@ class KickTab:
             )
             self._empty.place(in_=self._scroll.canvas, relx=0.5, rely=0.4, anchor="center")
 
+    def refresh_link_alert(self) -> None:
+        """
+        Raise the "connect your account" problem for a campaign that needs one, but only
+        for a campaign the miner wants to mine: an excluded, unlisted or finished one
+        isn't a problem. Rechecked when the Kick lists or the priority mode change.
+        """
+        kick = self._manager._twitch.kick
+        needs_link = next(
+            (c for c in self._all_campaigns if c.needs_link and kick.wants(c)), None
+        )
+        self._update_link_alert(needs_link)
+
     def _update_link_alert(self, needs_link: KickCampaign | None) -> None:
         alerts = self._manager.alerts
         if needs_link is not None:
@@ -4268,6 +4280,7 @@ class KickTab:
         self._priority_list.insert("end", game_name)
         self._priority_list.see("end")
         self.update_choices()
+        self.refresh_link_alert()
 
     def priority_move(self, amount: int) -> None:
         # amount > 0 = up, amount < 0 = down
@@ -4297,6 +4310,7 @@ class KickTab:
         del self._settings.kick_priority[idx]
         self._settings.alter()
         self.update_choices()
+        self.refresh_link_alert()
 
     @rechecks_suggestions
     def exclude_add(self) -> None:
@@ -4312,6 +4326,7 @@ class KickTab:
         self._exclude_list.delete(0, "end")
         self._exclude_list.insert("end", *sorted(exclude))
         self.update_choices()
+        self.refresh_link_alert()
 
     @rechecks_suggestions
     def exclude_delete(self) -> None:
@@ -4323,6 +4338,7 @@ class KickTab:
         self._settings.kick_exclude.discard(item)
         self._settings.alter()
         self.update_choices()
+        self.refresh_link_alert()
 
 
 class HelpTab:
