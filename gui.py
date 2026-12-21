@@ -3816,6 +3816,8 @@ class KickTab:
     def set_watching(self, channel: KickChannel | None, campaign: KickCampaign | None) -> None:
         self._campaign = campaign
         self._watching = channel
+        if channel is not None:
+            self._manager.mining_resumed("kick")
         if campaign is None:
             self._stop_ticking()
             self._card.clear()
@@ -4607,6 +4609,9 @@ class GUIManager:
             column=0, row=0, sticky="w"
         )
         self.kick_output = ConsoleOutput(self, kick_bottom)
+        # the "nothing to mine" message each platform last logged, so that it's logged
+        # once when the miner goes idle, not again on every check that finds nothing
+        self._idle_logged: dict[str, str | None] = {"twitch": None, "kick": None}
         self.kick_output.frame.grid(column=0, row=1, sticky="nsew")
 
         # Campaigns: Twitch and Kick, one at a time
@@ -4902,6 +4907,7 @@ class GUIManager:
         # mining again: whatever stood in the way is gone
         self.alerts.hide("twitch_connection")
         self.alerts.hide("twitch_idle")
+        self.mining_resumed("twitch")
         if self.twitch_card._chip_override == "error":
             self.twitch_card.set_chip(None)
         self.progress.display(drop, countdown=countdown, subone=subone)  # main tab
@@ -4924,8 +4930,14 @@ class GUIManager:
         Reload both platforms: Twitch fetches its inventory again, and the Kick miner
         fetches its campaigns again, retrying the ones that needed an account connected.
         """
+        # an explicit reload says again what it found, even if nothing changed
+        self.mining_resumed("twitch")
+        self.mining_resumed("kick")
         self._twitch.change_state(State.INVENTORY_FETCH)
         self._twitch.kick.reload()
+
+    def mining_resumed(self, platform: str) -> None:
+        self._idle_logged[platform] = None
 
     # the narrowest the window can be made (wider if the content needs it)
     MIN_WIDTH = 1250
@@ -5012,15 +5024,27 @@ class GUIManager:
         prefix = template.split("{", 1)[0].strip()
         return bool(prefix) and message.startswith(prefix)
 
+    def _repeats_idle(self, platform: str, message: str, idle: tuple[str, ...]) -> bool:
+        # True if this "nothing to mine" message was already logged since mining last stopped
+        if message not in idle:
+            return False
+        if self._idle_logged[platform] == message:
+            return True
+        self._idle_logged[platform] = message
+        return False
+
     def print(self, message: str):
         # Kick messages go to the log under the Kick panel, everything else under Twitch
         if message.startswith(KICK_PREFIX):
             message = message[len(KICK_PREFIX):].lstrip()
-            self.kick_output.print(message)
+            if not self._repeats_idle("kick", message, (_("kick", "no_campaign"),)):
+                self.kick_output.print(message)
             if _("kick", "cloudflare") in message:
                 self.kick.blocked = True
             return
-        self.output.print(message)
+        idle = (_("status", "no_campaign"), _("status", "no_channel"))
+        if not self._repeats_idle("twitch", message, idle):
+            self.output.print(message)
         # problems the Twitch miner only reports in the log surface on the problem strip
         if (
             self._starts_like(message, _("error", "no_connection"))
