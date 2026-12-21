@@ -1129,10 +1129,18 @@ class LoginForm:
     def update(self, status: str, user_id: int | None):
         if user_id is not None:
             text = _("gui", "card", "account_id").format(status=status, user_id=user_id)
+            self.account = _("gui", "account", "status_id").format(
+                status=status, user_id=user_id
+            )
         else:
             text = _("gui", "card", "account").format(status=status)
+            self.account = status
         self._var.set(text)
         self._manager.scorebug.update("twitch", sub=status)
+        # the same line, in the account block on the Settings page
+        settings = getattr(self._manager, "settings", None)
+        if settings is not None:
+            settings.set_twitch_account(self.account)
 
 
 def format_duration(minutes: int, seconds: int = 0) -> str:
@@ -3045,6 +3053,53 @@ def follow_width(label: ttk.Label, container: ttk.Widget, *, margin: int = 0) ->
     container.bind("<Configure>", wrap, add="+")
 
 
+class ConfirmRow:
+    """
+    Asks before an action that can't be taken back, in place: pressing the action swaps
+    its row of buttons for the question, the action in red, and Cancel.
+    """
+    def __init__(
+        self,
+        replaces: ttk.Widget,
+        *,
+        question: str,
+        action: str,
+        command: abc.Callable[[], Any],
+    ):
+        self._replaces = replaces
+        self._command = command
+        self.frame = frame = ttk.Frame(replaces.master, style="Panel.TFrame")
+        label = ttk.Label(
+            frame, text=question, style="Panel.TLabel", wraplength=270, justify="left"
+        )
+        label.grid(column=0, row=0, columnspan=2, sticky="w")
+        follow_width(label, frame)
+        ttk.Button(
+            frame, text=action, style="Danger.TButton", command=self._confirm
+        ).grid(column=0, row=1, sticky="w", padx=(0, 6), pady=(8, 0))
+        ttk.Button(
+            frame, text=_("gui", "account", "cancel"), command=self.cancel
+        ).grid(column=1, row=1, sticky="w", pady=(8, 0))
+        # take the place of the buttons it replaces while asking
+        place = {
+            key: value for key, value in replaces.grid_info().items() if key != "in"
+        }
+        frame.grid(**place)
+        frame.grid_remove()
+
+    def ask(self) -> None:
+        self._replaces.grid_remove()
+        self.frame.grid()
+
+    def cancel(self) -> None:
+        self.frame.grid_remove()
+        self._replaces.grid()
+
+    def _confirm(self) -> None:
+        self.cancel()
+        self._command()
+
+
 def field_label(master: ttk.Widget, text: str, row: int, *, top: int = 14) -> None:
     ttk.Label(master, text=plain(text), style="FieldLabel.TLabel").grid(
         column=0, row=row, columnspan=2, sticky="w", pady=(top, 4)
@@ -3257,7 +3312,7 @@ class SettingsPanel:
                 style="Wrap.Panel.TCheckbutton",
             ).grid(column=0, row=(irow := irow + 1), sticky="w", pady=3)
 
-        # Twitch column: mining on or off, the game lists and the reload
+        # Twitch column: mining on or off, the account, the game lists
         ttk.Checkbutton(
             twitch,
             text=plain(_("gui", "settings", "general", "twitch_enabled")),
@@ -3265,6 +3320,33 @@ class SettingsPanel:
             command=self.update_twitch_enabled,
             style="Strong.Panel.TCheckbutton",
         ).grid(column=0, row=0, sticky="w")
+        # the same account block as Kick's: logging in happens on its own, in the browser
+        account = ttk.Frame(twitch, style="Panel.TFrame")
+        account.grid(column=0, row=1, sticky="ew", pady=(16, 0))
+        account.columnconfigure(0, weight=1)
+        ttk.Label(
+            account, text=_("gui", "account", "name"), style="FieldLabel.TLabel"
+        ).grid(column=0, row=0, sticky="w", pady=(0, 4))
+        login = getattr(manager, "login", None)
+        self._twitch_account = StringVar(
+            twitch, login.account if login is not None else _("gui", "login", "logged_out")
+        )
+        ttk.Label(
+            account, textvariable=self._twitch_account, style="Panel.TLabel"
+        ).grid(column=0, row=1, sticky="w")
+        buttons = ttk.Frame(account, style="Panel.TFrame")
+        buttons.grid(column=0, row=2, sticky="w", pady=(8, 0))
+        self._twitch_logout = ttk.Button(
+            buttons, text=_("gui", "account", "logout"), state="disabled"
+        )
+        self._twitch_logout.grid(column=0, row=0)
+        self._twitch_logout_confirm = ConfirmRow(
+            buttons,
+            question=_("gui", "account", "logout_twitch"),
+            action=_("gui", "account", "logout"),
+            command=self._logout_twitch,
+        )
+        self._twitch_logout.configure(command=self._twitch_logout_confirm.ask)
         priority, self._priority_entry, self._priority_list = list_editor(
             manager,
             twitch,
@@ -3281,8 +3363,8 @@ class SettingsPanel:
             ],
             height=6,
         )
-        priority.grid(column=0, row=1, sticky="nsew", pady=(16, 0))
-        twitch.rowconfigure(1, weight=1)
+        priority.grid(column=0, row=2, sticky="nsew", pady=(16, 0))
+        twitch.rowconfigure(2, weight=1)
         exclude, self._exclude_entry, self._exclude_list = list_editor(
             manager,
             twitch,
@@ -3293,7 +3375,40 @@ class SettingsPanel:
             on_delete=self.exclude_delete,
             height=4,
         )
-        exclude.grid(column=0, row=2, sticky="nsew", pady=(16, 0))
+        exclude.grid(column=0, row=3, sticky="nsew", pady=(16, 0))
+
+    def set_twitch_account(self, text: str) -> None:
+        self._twitch_account.set(text)
+
+    def set_twitch_logout(self, enabled: bool) -> None:
+        """
+        Log out is offered while logged in to Twitch.
+        """
+        self._twitch_logout.configure(state="normal" if enabled else "disabled")
+        if not enabled:
+            self._twitch_logout_confirm.cancel()
+
+    def _logout_twitch(self) -> None:
+        # sync to async bridge
+        asyncio.create_task(task_wrapper(self._revoke_twitch_token)())
+
+    async def _revoke_twitch_token(self) -> None:
+        twitch = self._manager._twitch
+        self.set_twitch_logout(False)
+        auth_state = await twitch.get_auth()
+        async with twitch.request(
+            "POST",
+            "https://id.twitch.tv/oauth2/revoke",
+            data={
+                "client_id": twitch._client_type.CLIENT_ID,
+                "token": auth_state.access_token,
+            }
+        ) as response:
+            if response.status == 200:
+                auth_state.invalidate(delete_cookies=True)
+            else:
+                logger.error(f"Failed to invalidate the auth token: {response.status}")
+        twitch.change_state(State.RESTART)
 
     def _toggle_advanced(self, name: str) -> None:
         setattr(self._settings, name, bool(self._vars[name].get()))  # type: ignore[literal-required]
@@ -3683,9 +3798,16 @@ class KickTab:
         )
         self._login_button.grid(column=0, row=0, padx=(0, 6))
         self._logout_button = ttk.Button(
-            buttons, text=_("gui", "kick", "logout"), command=self._logout, state="disabled"
+            buttons, text=_("gui", "kick", "logout"), state="disabled"
         )
         self._logout_button.grid(column=1, row=0)
+        self._logout_confirm = ConfirmRow(
+            buttons,
+            question=_("gui", "account", "logout_kick"),
+            action=_("gui", "kick", "logout"),
+            command=self._logout,
+        )
+        self._logout_button.configure(command=self._logout_confirm.ask)
         token_label = ttk.Label(
             account,
             text=_("gui", "kick", "token_label"),
@@ -3854,6 +3976,7 @@ class KickTab:
         else:
             text = status or _("gui", "kick", "logged_out")
             self._logout_button.config(state="disabled")
+            self._logout_confirm.cancel()
         self._vars["login"].set(text)
         self._card_account.set(_("gui", "card", "account").format(status=text))
         self._manager.scorebug.update("kick", sub=username or '')
@@ -4497,45 +4620,6 @@ class HelpTab:
         # Twitch connection details (websockets)
         self.websockets = WebsocketStatus(manager, right)
         self.websockets.frame.grid(column=0, row=0, sticky="nsew", pady=(0, 12))
-        # Invalidate the auth token
-        invalidate = panel(right, 1, plain(_("gui", "help", "invalidate", "button")))
-        invalidate_text = ttk.Label(
-            invalidate,
-            text=plain(_("gui", "help", "invalidate", "text")),
-            style="PanelMuted.TLabel",
-            wraplength=300,
-            justify="left",
-        )
-        invalidate_text.grid(column=0, row=1, columnspan=2, sticky="w")
-        follow_width(invalidate_text, invalidate, margin=40)
-        self._invalidate_button: ttk.Button = ttk.Button(
-            invalidate,
-            text=_("gui", "help", "invalidate", "button"),
-            command=self.invalidate_token,
-            state="disabled",
-            style="Danger.TButton",
-        )
-        self._invalidate_button.grid(column=0, row=2, columnspan=2, sticky="w", pady=(10, 0))
-
-    def invalidate_token(self) -> None:
-        # sync to async bridge
-        asyncio.create_task(task_wrapper(self._invalidate_token)())
-
-    async def _invalidate_token(self) -> None:
-        auth_state = await self._twitch.get_auth()
-        async with self._twitch.request(
-            "POST",
-            "https://id.twitch.tv/oauth2/revoke",
-            data={
-                "client_id": self._twitch._client_type.CLIENT_ID,
-                "token": auth_state.access_token,
-            }
-        ) as response:
-            if response.status == 200:
-                auth_state.invalidate(delete_cookies=True)
-            else:
-                logger.error(f"Failed to invalidate the auth token: {response.status}")
-        self._twitch.change_state(State.RESTART)
 
 
 ##########################################

@@ -242,18 +242,12 @@ class GUIHelpLinks(TypedDict):
     campaigns: str
 
 
-class GUIHelpInvalidate(TypedDict):
-    button: str
-    text: str
-
-
 class GUIHelp(TypedDict):
     links: GUIHelpLinks
     how_it_works: str
     how_it_works_text: str
     getting_started: str
     getting_started_text: str
-    invalidate: GUIHelpInvalidate
 
 
 class GUIKickHeadings(TypedDict):
@@ -311,6 +305,15 @@ class GUIKick(TypedDict):
     skip_badges_emotes: str
 
 
+class GUIAccount(TypedDict):
+    name: str
+    status_id: str
+    logout: str
+    cancel: str
+    logout_twitch: str
+    logout_kick: str
+
+
 class GUICard(TypedDict):
     account: str
     account_id: str
@@ -363,6 +366,7 @@ class GUIAlerts(TypedDict):
 
 class GUIMessages(TypedDict):
     output: str
+    account: GUIAccount
     card: GUICard
     chip: GUIChip
     alerts: GUIAlerts
@@ -474,6 +478,14 @@ default_translation: Translation = {
     },
     "gui": {
         "output": "Activity",
+        "account": {
+            "name": "Account",
+            "status_id": "{status} (ID {user_id})",
+            "logout": "Log out",
+            "cancel": "Cancel",
+            "logout_twitch": "Log out of Twitch? Twitch stops mining until you log in again.",
+            "logout_kick": "Log out of Kick? Kick stops mining until you log in again.",
+        },
         "card": {
             "account": "Account: {status}",
             "account_id": "Account: {status} (ID {user_id})",
@@ -785,10 +797,6 @@ default_translation: Translation = {
                 "the \"Priority mode\", requires you to press on \"Reload\" "
                 "for the changes to take an effect."
             ),
-            "invalidate": {
-                "button": "Invalidate",
-                "text": "Invalidate the authentication token (log out):",
-            },
         },
     },
 }
