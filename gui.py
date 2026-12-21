@@ -2488,6 +2488,8 @@ class TrayIcon:
         if self.icon is not None:
             # self.stop()
             self.icon.visible = False
+        # coming back from the tray is a glance at both platforms, whatever page was left open
+        self._manager.nav.select(self._manager.OVERVIEW_TAB)
         self._manager._root.deiconify()
 
     def notify(
@@ -3010,18 +3012,6 @@ class InventoryOverview:
         self.update_progress(drop, label)
 
 
-def proxy_validate(entry: PlaceholderEntry, settings: Settings) -> bool:
-    raw_url = entry.get().strip()
-    entry.replace(raw_url)
-    url = URL(raw_url)
-    valid = url.host is not None and url.port is not None
-    if not valid:
-        entry.clear()
-        url = URL()
-    settings.proxy = url
-    return valid
-
-
 class _SettingsVars(TypedDict):
     tray: IntVar
     twitch_enabled: IntVar
@@ -3283,13 +3273,24 @@ class SettingsPanel:
         self._proxy = PlaceholderEntry(
             app,
             width=18,
-            validate="focusout",
             prefill="http://",
             textvariable=self._vars["proxy"],
             placeholder="http://username:password@address:port",
         )
-        self._proxy.config(validatecommand=partial(proxy_validate, self._proxy, self._settings))
         self._proxy.grid(column=0, row=(irow := irow + 1), sticky="ew")
+        # checked when the field is left (Enter leaves it too)
+        self._proxy.bind("<FocusOut>", self._apply_proxy, add="+")
+        self._proxy.bind("<Return>", lambda event: manager._root.focus_set())
+        self._proxy_warning = ttk.Label(
+            app,
+            text=_("gui", "settings", "general", "proxy_invalid"),
+            style="PanelDanger.TLabel",
+            wraplength=270,
+            justify="left",
+        )
+        self._proxy_warning.grid(column=0, row=(irow := irow + 1), sticky="w", pady=(4, 0))
+        self._proxy_warning.grid_remove()
+        follow_width(self._proxy_warning, app)
         # Advanced
         ttk.Frame(app, style="Rule.TFrame", height=1).grid(
             column=0, row=(irow := irow + 1), sticky="ew", pady=(18, 14)
@@ -3623,6 +3624,34 @@ class SettingsPanel:
         # saved, but the miners only pick it up on Reload
         self._manager.setting_changed()
         self.update_priority_choices()
+
+    def _apply_proxy(self, event: tk.Event[PlaceholderEntry] | None = None) -> None:
+        """
+        Save the proxy if it has an address and a port, or clear it if the field is empty.
+        Anything else stays in the field, unsaved, with a warning under it, so a typo can
+        be fixed instead of typed again.
+        """
+        entry = self._proxy
+        raw_url = entry.get().strip()
+        if raw_url in ('', "http://"):
+            # no proxy: the empty field shows its placeholder again
+            entry.clear()
+            self._settings.proxy = URL()
+            self._proxy_warning.grid_remove()
+            return
+        try:
+            url: URL | None = URL(raw_url)
+        except ValueError:
+            # like a port that isn't a number
+            url = None
+        if url is not None and url.host is not None and url.port is not None:
+            if raw_url != entry.get():
+                entry.replace(raw_url)
+            self._settings.proxy = url
+            self._proxy_warning.grid_remove()
+        else:
+            # leave the saved proxy as it was
+            self._proxy_warning.grid()
 
     def focus_proxy(self) -> None:
         self._proxy.focus_set()

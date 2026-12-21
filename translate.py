@@ -205,6 +205,7 @@ class GUISettingsGeneral(TypedDict):
     dark_mode: str
     priority_mode: str
     proxy: str
+    proxy_invalid: str
     twitch_enabled: str
     cross_priority: str
 
@@ -686,6 +687,10 @@ default_translation: Translation = {
                 "dark_mode": "Dark mode: ",
                 "priority_mode": "Priority mode: ",
                 "proxy": "Proxy (requires restart):",
+                "proxy_invalid": (
+                    "That isn't a proxy address: it should look like "
+                    "http://127.0.0.1:8080. Not saved."
+                ),
                 "twitch_enabled": "Twitch mining: ",
                 "cross_priority": "Tell me about drops for my priority games on the other platform",
             },
