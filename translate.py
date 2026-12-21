@@ -323,6 +323,8 @@ class GUICard(TypedDict):
     left: str
     nothing: str
     nothing_hint: str
+    retrying: str
+    waiting_login: str
     campaign_line: str
     score: str
     drops: str
@@ -346,6 +348,8 @@ class GUIChip(TypedDict):
 
 class GUIAlerts(TypedDict):
     twitch_login: str
+    twitch_login_browser: str
+    logged_in_check: str
     twitch_connection: str
     twitch_link: str
     twitch_idle: str
@@ -417,7 +421,8 @@ default_translation: Translation = {
         "browser": {
             "startup": "Opening the browser...",
             "login_to_complete": (
-                "Complete the login procedure manually by pressing the Login button again."
+                "Log in to Twitch in the browser window that opened. "
+                "The miner carries on by itself once you're logged in."
             ),
             "no_token": "No authorization token could be found.",
             "closed_window": (
@@ -496,6 +501,8 @@ default_translation: Translation = {
             "left": "left on this drop",
             "nothing": "Not mining yet",
             "nothing_hint": "A drop shows up here once a channel is being watched.",
+            "retrying": "Can't reach Twitch, retrying",
+            "waiting_login": "Waiting for you to log in",
             "campaign_line": "Campaign: {claimed} of {total} drops claimed, {time} to finish",
             "score": "claimed",
             "drops": "Drops in this campaign",
@@ -517,6 +524,10 @@ default_translation: Translation = {
         },
         "alerts": {
             "twitch_login": "Twitch needs you to log in before it can mine.",
+            "twitch_login_browser": (
+                "Finish logging in to Twitch in the browser window that opened."
+            ),
+            "logged_in_check": "I've logged in",
             "twitch_connection": (
                 "Twitch can't be reached right now. The miner keeps retrying, "
                 "the details are in Activity."
@@ -600,7 +611,7 @@ default_translation: Translation = {
             "username": "Username",
             "password": "Password",
             "twofa_code": "2FA code (optional)",
-            "button": "Login",
+            "button": "Log in",
         },
         "websocket": {
             "name": "Websocket Status",
@@ -760,7 +771,7 @@ default_translation: Translation = {
             "fetching": "Fetching campaigns...",
             "gathering": "Looking for a channel...",
             "login_required": "Login required",
-            "error": "Error - see the output",
+            "error": "Error - details in Activity below",
             "links": "Links:",
             "drops_link": "Kick drops page (campaigns, account connections)",
             "app_settings_note": (

@@ -1067,17 +1067,27 @@ class LoginForm:
         if token or clear_all:
             self._token_entry.clear()
 
-    async def wait_for_login_press(self) -> None:
+    async def wait_for_login_press(self, *, browser_open: bool = False) -> None:
+        """
+        Wait for the login button. With the login browser open, the miner notices the login
+        by itself and the button only says it's done; otherwise it (re)opens the browser.
+        """
         self._confirm.clear()
         alerts = self._manager.alerts
+        if browser_open:
+            message = _("gui", "alerts", "twitch_login_browser")
+            action = _("gui", "alerts", "logged_in_check")
+        else:
+            message = _("gui", "alerts", "twitch_login")
+            action = _("gui", "alerts", "login")
         try:
-            self._button.config(state="normal")
+            self._button.config(state="normal", text=action)
             self._button.grid()
-            self._card.set_chip("login")
+            self._card.set_chip("login", problem=_("gui", "card", "waiting_login"))
             alerts.show(
                 "twitch_login",
-                _("gui", "alerts", "twitch_login"),
-                action=_("gui", "alerts", "login"),
+                message,
+                action=action,
                 command=self._confirm.set,
                 platform="twitch",
                 urgent=True,
@@ -1603,8 +1613,11 @@ class PlatformCard:
         status_row = ttk.Frame(body, style="Panel.TFrame")
         status_row.grid(column=0, row=6, sticky="ew")
         status_row.columnconfigure(0, weight=1)
+        # the status, or while the chip shows a problem, the problem
+        self._status_shown = StringVar(body)
+        self._problem: str | None = None
         self._status_label = ttk.Label(
-            status_row, textvariable=self.status_var, style="Panel.TLabel", wraplength=240
+            status_row, textvariable=self._status_shown, style="Panel.TLabel", wraplength=240
         )
         self._status_label.grid(column=0, row=0, sticky="w")
         # the channel being watched, and the others it could switch to
@@ -1632,6 +1645,7 @@ class PlatformCard:
         self._picker_button.grid(column=1, row=0, sticky="e", padx=(6, 0))
         self._picker_box.grid(column=0, row=0, sticky="e")
         self._picker.grid_remove()
+        self._picker_wanted: bool = False
         self._picker_labels: list[str] = []
         self._picker_current: int | None = None
         self._on_switch: abc.Callable[[int], Any] | None = None
@@ -1656,6 +1670,7 @@ class PlatformCard:
         if not labels:
             self._picker_labels = []
             self._picker_current = None
+            self._picker_wanted = False
             self._picker.grid_remove()
             return
         picked = self._picker_var.get()
@@ -1670,7 +1685,8 @@ class PlatformCard:
             # show the channel being watched, unless the user is picking another one
             self._picker_var.set(labels[current] if current is not None else '')
         self._picker_changed()
-        self._picker.grid()
+        self._picker_wanted = True
+        self._update_chip()
 
     def _widen_popdown(self) -> None:
         """
@@ -1705,11 +1721,16 @@ class PlatformCard:
             self._on_switch(self._picker_labels.index(picked))
 
     def _wrap(self, event: tk.Event[ttk.Frame]) -> None:
-        width = event.width - 36 - WRAP_SLACK
+        width = self._text_width = event.width - 36 - WRAP_SLACK
         for label in (self._game_label, self._campaign_label, self._campaign_line):
             wrap_to(label, width)
-        # the status shares its row with the channel picker
-        wrap_to(self._status_label, width - 370)
+        self._wrap_status()
+
+    def _wrap_status(self) -> None:
+        # the status shares its row with the channel picker, when that's shown
+        width = getattr(self, "_text_width", 0)
+        if width:
+            wrap_to(self._status_label, width - (370 if self._picker.winfo_ismapped() else 0))
 
     # chip and status
     def set_chip_map(self, mapping: dict[str, str]) -> None:
@@ -1720,9 +1741,16 @@ class PlatformCard:
         self._chip_map = mapping
         self._update_chip()
 
-    def set_chip(self, chip: str | None) -> None:
+    def set_chip(self, chip: str | None, *, problem: str | None = None) -> None:
+        """
+        Force the chip (None goes back to the status's own); problem is what the status line
+        says meanwhile, if the status itself doesn't say it.
+        """
         self._chip_override = chip
+        self._problem = problem if chip is not None else None
         self._update_chip()
+
+    TROUBLE = ("error", "login")
 
     def _update_chip(self) -> None:
         status = self.status_var.get()
@@ -1730,6 +1758,16 @@ class PlatformCard:
         if chip is None:
             chip = "mining" if self._showing else ("busy" if status else "idle")
         self._scorebug.update(self.platform, chip=chip, enabled=self._enabled)
+        # a problem is what the status line says, in red, and there's no channel to switch
+        # to meanwhile: the panel can't say "Watching" while the chip says Error
+        trouble = chip in self.TROUBLE
+        self._status_shown.set((self._problem if trouble else None) or status)
+        self._status_label.configure(style="PanelDanger.TLabel" if trouble else "Panel.TLabel")
+        if self._picker_wanted and not trouble:
+            self._picker.grid()
+        else:
+            self._picker.grid_remove()
+        self._status_label.after_idle(self._wrap_status)
 
     def set_status(self, text: str) -> None:
         self.status_var.set(text)
@@ -5367,7 +5405,7 @@ class GUIManager:
                 platform="twitch",
                 urgent=True,
             )
-            self.twitch_card.set_chip("error")
+            self.twitch_card.set_chip("error", problem=_("gui", "card", "retrying"))
         elif message in (_("status", "no_campaign"), _("status", "no_channel")):
             self.alerts.show(
                 "twitch_idle",

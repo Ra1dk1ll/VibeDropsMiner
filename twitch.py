@@ -177,7 +177,7 @@ class _AuthState:
                 gui_print(_("login", "browser", "login_to_complete"))
                 await first_to_complete([
                     url_waiter(),
-                    coro_unless_closed(login_form.wait_for_login_press()),
+                    coro_unless_closed(login_form.wait_for_login_press(browser_open=True)),
                 ])
 
                 # check if the browser window is still open
