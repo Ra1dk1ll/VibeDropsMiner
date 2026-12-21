@@ -37,7 +37,7 @@ if sys.platform == "darwin":
 
 from translate import _
 from cache import ImageCache
-from exceptions import MinerException, ExitRequest
+from exceptions import ExitRequest
 from utils import resource_path, set_root_icon, webopen, task_wrapper, Game, _T
 from constants import (
     MAX_INT,
@@ -1220,6 +1220,17 @@ class Scorebug:
         if changed and self._pending is None:
             # coalesce several updates into a single redraw
             self._pending = self.canvas.after_idle(self.redraw)
+        if changed and self.TRAY_FIELDS.intersection(fields):
+            # the tray shows the same state, for when the window is hidden
+            tray = getattr(self._manager, "tray", None)
+            if tray is not None:
+                tray.refresh()
+
+    # what the tray shows: not the clock, which would rewrite the tooltip every second
+    TRAY_FIELDS = frozenset(("chip", "enabled", "score", "percent"))
+
+    def side(self, platform: str) -> _Side:
+        return self._sides[platform]
 
     def _clock_width(self, text: str, font: Font) -> int:
         digit = max(font.measure(d) for d in "0123456789")
@@ -2345,6 +2356,8 @@ class TrayIcon:
             "maint": Image_module.open(resource_path("icons/maint.ico")),
         }
         self._icon_state: str = "pickaxe"
+        self._title: str = self.TITLE
+        self._stopped: bool = False
         self._button = ttk.Button(master, command=self.minimize, text=_("gui", "tray", "minimize"))
 
         # Hides Tray button for macOS
@@ -2356,40 +2369,70 @@ class TrayIcon:
         for icon_image in self._icon_images.values():
             icon_image.close()
 
-    def _shorten(self, text: str, by_len: int, min_len: int) -> str:
-        if (text_len := len(text)) <= min_len + 3 or by_len <= 0:
-            # cannot shorten
-            return text
-        return text[:-min(by_len + 3, text_len - min_len)] + "..."
+    # the tray icon each scorebug chip asks for, and which one wins when the two platforms
+    # differ: anything needing the user first, then mining, then busy, then idle
+    CHIP_ICONS = {"login": "error", "error": "error", "mining": "active", "busy": "maint"}
+    ICON_RANK = ("error", "active", "maint", "idle")
+    MAX_TITLE = 127  # Windows cuts tray tooltips at 128 characters
+    MAX_GAME = 28
 
-    def get_title(self, drop: TimedDrop | None) -> str:
-        if drop is None:
-            return self.TITLE
-        campaign = drop.campaign
-        title_parts: list[str] = [
-            f"{self.TITLE}\n",
-            f"{campaign.game.name}\n",
-            drop.rewards_text(),
-            f" {drop.progress:.1%} ({campaign.claimed_drops}/{campaign.total_drops})"
-        ]
-        min_len: int = 30
-        max_len: int = 127
-        missing_len = len(''.join(title_parts)) - max_len
-        if missing_len > 0:
-            # try shortening the reward text
-            title_parts[2] = self._shorten(title_parts[2], missing_len, min_len)
-            missing_len = len(''.join(title_parts)) - max_len
-        if missing_len > 0:
-            # try shortening the game name
-            title_parts[1] = self._shorten(title_parts[1], missing_len, min_len)
-            missing_len = len(''.join(title_parts)) - max_len
-        if missing_len > 0:
-            raise MinerException(f"Title couldn't be shortened: {''.join(title_parts)}")
-        return ''.join(title_parts)
+    def _platform_line(self, platform: str) -> tuple[str, str | None]:
+        """
+        One platform's line in the tooltip, and the tray icon it asks for (None if it's off).
+        Taken from the scorebug, so the tray never says something the window doesn't.
+        """
+        side = self._manager.scorebug.side(platform)
+        chip = side["chip"] if side["enabled"] else "off"
+        if chip == "mining":
+            card = getattr(self._manager, f"{platform}_card", None)
+            game = card.game_var.get() if card is not None else ''
+            if len(game) > self.MAX_GAME:
+                game = game[:self.MAX_GAME - 3].rstrip() + "..."
+            detail = " · ".join(part for part in (game, side["score"], side["percent"]) if part)
+        else:
+            detail = _("gui", "chip", chip)
+        icon = None if chip == "off" else self.CHIP_ICONS.get(chip, "idle")
+        return f"{side['name']}: {detail}", icon
+
+    def refresh(self) -> None:
+        """
+        Show both platforms in the tray: the icon for whichever needs attention most,
+        and a line for each in the tooltip.
+        """
+        if self._stopped or getattr(self._manager, "kick_card", None) is None:
+            # the miner has stopped, or the window is still being built
+            return
+        lines = [self.TITLE]
+        icons: list[str] = []
+        for platform in ("twitch", "kick"):
+            line, icon = self._platform_line(platform)
+            lines.append(line)
+            if icon is not None:
+                icons.append(icon)
+        state = min(icons, key=self.ICON_RANK.index) if icons else "idle"
+        title = "\n".join(lines)[:self.MAX_TITLE]
+        if state != self._icon_state:
+            self._icon_state = state
+            if self.icon is not None:
+                self.icon.icon = self._icon_images[state]
+        if title != self._title:
+            self._title = title
+            if self.icon is not None:
+                self.icon.title = title
+
+    def show_stopped(self) -> None:
+        """
+        The miner stopped on its own (a fatal error): the error icon, for good.
+        """
+        self._stopped = True
+        self._icon_state = "error"
+        self._title = f"{self.TITLE}\n{_('gui', 'status', 'terminated')}"
+        if self.icon is not None:
+            self.icon.icon = self._icon_images["error"]
+            self.icon.title = self._title
 
     def _start(self):
         loop = asyncio.get_running_loop()
-        drop = self._manager.progress._drop
 
         # we need this because tray icon lives in a separate thread
         def bridge(func):
@@ -2401,7 +2444,7 @@ class TrayIcon:
             pystray.MenuItem(_("gui", "tray", "quit"), bridge(self.quit)),
         )
         self.icon = pystray.Icon(
-            "twitch_miner", self._icon_images[self._icon_state], self.get_title(drop), menu
+            "twitch_miner", self._icon_images[self._icon_state], self._title, menu
         )
         # self.icon.run_detached()
         loop.run_in_executor(None, self.icon.run)
@@ -2446,16 +2489,6 @@ class TrayIcon:
             return asyncio.create_task(notifier())
         return None
 
-    def update_title(self, drop: TimedDrop | None):
-        if self.icon is not None:
-            self.icon.title = self.get_title(drop)
-
-    def change_icon(self, state: str):
-        if state not in self._icon_images:
-            raise ValueError("Invalid icon state")
-        self._icon_state = state
-        if self.icon is not None:
-            self.icon.icon = self._icon_images[state]
 
 
 class CampaignDisplay(TypedDict):
@@ -4984,11 +5017,10 @@ class GUIManager:
             self.twitch_card.set_chip(None)
         self.progress.display(drop, countdown=countdown, subone=subone)  # main tab
         # inventory overview is updated from within drops themselves via change events
-        self.tray.update_title(drop)  # tray
+        # (the tray follows the scorebug)
 
     def clear_drop(self):
         self.progress.display(None)
-        self.tray.update_title(None)
 
     def _select_page(self, index: int, event: tk.Event[tk.Misc] | None = None) -> None:
         self.nav.select(index)
