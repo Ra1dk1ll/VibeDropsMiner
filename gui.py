@@ -5048,9 +5048,18 @@ class GUIManager:
         ):
             self.nav.add(page, name=name)
         self.nav.select(self.OVERVIEW_TAB)
-        root.bind_all("<Control-Tab>", lambda e: self.nav.step(1))
-        root.bind_all("<Control-Shift-Tab>", lambda e: self.nav.step(-1))
-        root.bind_all("<Control-ISO_Left_Tab>", lambda e: self.nav.step(-1))
+
+        def step_page(amount: int, event: tk.Event[tk.Misc]) -> str:
+            self.nav.step(amount)
+            return "break"  # don't move the keyboard focus as well
+
+        # NOTE: These are bound to the window, because with bind_all, Tk's own Tab binding
+        # takes precedence over them
+        root.bind("<Control-Tab>", partial(step_page, 1))
+        root.bind("<Control-Shift-Tab>", partial(step_page, -1))
+        if root.tk.call("tk", "windowingsystem") == "x11":
+            # what Shift+Tab is called on Linux; other systems can reject the name with an error
+            root.bind("<Control-ISO_Left_Tab>", partial(step_page, -1))
         for index in range(4):
             root.bind_all(f"<Control-Key-{index + 1}>", partial(self._select_page, index))
 
