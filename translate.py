@@ -740,7 +740,7 @@ default_translation: Translation = {
             "logged_in": "Logged in as: {user}",
             "logged_out": "Not logged in",
             "logging_in": "Logging in...",
-            "login_browser": "Login with browser",
+            "login_browser": "Log in",
             "logout": "Log out",
             "token_label": "Or paste your kick.com 'session_token' cookie:",
             "token_use": "Use token",

@@ -36,7 +36,7 @@ VibeDropsMiner allows you to AFK mine timed **Twitch** and **Kick** drops, witho
 
 - Open the `Settings` page and tick `Enable Kick mining` in the Kick column (or press `Turn on` on the Overview's Kick panel).
 - Log in, either:
-  - with `Login with browser` - a browser window opens on kick.com, log in there as usual; the window closes on its own once the login is detected, or
+  - with `Log in` - a browser window opens on kick.com, log in there as usual; the window closes on its own once the login is detected, or
   - by pasting your `session_token` cookie: log into [kick.com](https://kick.com) in your browser, open the developer tools (F12) → Application (Chrome) / Storage (Firefox) → Cookies → `https://kick.com`, copy the value of `session_token` and paste it into the Kick column of the Settings page, then press `Use token`.
 - Kick reports watch time in whole minutes, every couple of minutes. In between, the Kick clock counts down by itself, so it's an approximation that can be off by up to a minute, and it's corrected whenever Kick reports again (it holds after 2.5 minutes without a report).
 - If a game on your Twitch priority list has a current Kick campaign but isn't on your Kick priority list, the Overview tells you (and so does a tray notification), with a button to add it - and the same the other way round. Dismiss the note to stop hearing about those games until the app restarts, or turn it off in Settings (`Tell me about drops for my priority games on the other platform`).

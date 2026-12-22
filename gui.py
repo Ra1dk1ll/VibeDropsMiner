@@ -3404,6 +3404,7 @@ class SettingsPanel:
             buttons, text=_("gui", "account", "logout"), state="disabled"
         )
         self._twitch_logout.grid(column=1, row=0)
+        self._twitch_logout.grid_remove()
         self._twitch_logout_confirm = ConfirmRow(
             buttons,
             question=_("gui", "account", "logout_twitch"),
@@ -3445,8 +3446,10 @@ class SettingsPanel:
         self._twitch_account.set(text)
         if logged_in:
             self._twitch_login.grid_remove()
+            self._twitch_logout.grid()
         else:
             self._twitch_login.grid()
+            self._twitch_logout.grid_remove()
 
     def set_twitch_login(self, action: str | None) -> None:
         """
@@ -3916,10 +3919,9 @@ class KickTab:
             buttons, text=_("gui", "kick", "login_browser"), command=self._browser_login
         )
         self._login_button.grid(column=0, row=0, padx=(0, 6))
-        self._logout_button = ttk.Button(
-            buttons, text=_("gui", "kick", "logout"), state="disabled"
-        )
+        self._logout_button = ttk.Button(buttons, text=_("gui", "kick", "logout"))
         self._logout_button.grid(column=1, row=0)
+        self._logout_button.grid_remove()
         self._logout_confirm = ConfirmRow(
             buttons,
             question=_("gui", "account", "logout_kick"),
@@ -4097,13 +4099,13 @@ class KickTab:
             text = _("gui", "kick", "logged_in").format(user=username)
             for widget in self._login_widgets:
                 widget.grid_remove()
-            self._logout_button.config(state="normal")
+            self._logout_button.grid()
             self._manager.alerts.hide("kick_login")
         else:
             text = status or _("gui", "kick", "logged_out")
             for widget in self._login_widgets:
                 widget.grid()
-            self._logout_button.config(state="disabled")
+            self._logout_button.grid_remove()
             self._logout_confirm.cancel()
         self._vars["login"].set(text)
         self._card_account.set(_("gui", "card", "account").format(status=text))
