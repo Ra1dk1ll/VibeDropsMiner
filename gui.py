@@ -1084,6 +1084,7 @@ class LoginForm:
         try:
             self._button.config(state="normal", text=action)
             self._button.grid()
+            self._manager.settings.set_twitch_login(action)
             self._card.set_chip("login", problem=_("gui", "card", "waiting_login"))
             alerts.show(
                 "twitch_login",
@@ -1098,7 +1099,11 @@ class LoginForm:
             alerts.hide("twitch_login")
             self._button.config(state="disabled")
             self._button.grid_remove()
+            self._manager.settings.set_twitch_login(None)
             self._card.set_chip(None)
+
+    def press(self) -> None:
+        self._confirm.set()
 
     async def ask_login(self) -> LoginData:
         self.update(_("gui", "login", "required"), None)
@@ -1152,7 +1157,7 @@ class LoginForm:
         # the same line, in the account block on the Settings page
         settings = getattr(self._manager, "settings", None)
         if settings is not None:
-            settings.set_twitch_account(self.account)
+            settings.set_twitch_account(self.account, logged_in=self.logged_in)
 
 
 def format_duration(minutes: int, seconds: int = 0) -> str:
@@ -3371,7 +3376,7 @@ class SettingsPanel:
             command=self.update_twitch_enabled,
             style="Strong.Panel.TCheckbutton",
         ).grid(column=0, row=0, sticky="w")
-        # the same account block as Kick's: logging in happens on its own, in the browser
+        # the same account block as Kick's
         account = ttk.Frame(twitch, style="Panel.TFrame")
         account.grid(column=0, row=1, sticky="ew", pady=(16, 0))
         account.columnconfigure(0, weight=1)
@@ -3387,10 +3392,18 @@ class SettingsPanel:
         ).grid(column=0, row=1, sticky="w")
         buttons = ttk.Frame(account, style="Panel.TFrame")
         buttons.grid(column=0, row=2, sticky="w", pady=(8, 0))
+        # does the same as the login button on the Overview page
+        self._twitch_login = ttk.Button(
+            buttons,
+            text=_("gui", "login", "button"),
+            command=lambda: manager.login.press(),
+            state="disabled",
+        )
+        self._twitch_login.grid(column=0, row=0, padx=(0, 6))
         self._twitch_logout = ttk.Button(
             buttons, text=_("gui", "account", "logout"), state="disabled"
         )
-        self._twitch_logout.grid(column=0, row=0)
+        self._twitch_logout.grid(column=1, row=0)
         self._twitch_logout_confirm = ConfirmRow(
             buttons,
             question=_("gui", "account", "logout_twitch"),
@@ -3428,8 +3441,21 @@ class SettingsPanel:
         )
         exclude.grid(column=0, row=3, sticky="nsew", pady=(16, 0))
 
-    def set_twitch_account(self, text: str) -> None:
+    def set_twitch_account(self, text: str, *, logged_in: bool) -> None:
         self._twitch_account.set(text)
+        if logged_in:
+            self._twitch_login.grid_remove()
+        else:
+            self._twitch_login.grid()
+
+    def set_twitch_login(self, action: str | None) -> None:
+        """
+        Log in can be pressed while the miner is waiting for it; action is what it says then.
+        """
+        self._twitch_login.configure(
+            text=action or _("gui", "login", "button"),
+            state="disabled" if action is None else "normal",
+        )
 
     def set_twitch_logout(self, enabled: bool) -> None:
         """
