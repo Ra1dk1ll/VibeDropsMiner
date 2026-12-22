@@ -858,6 +858,7 @@ class NavBar:
         self._pages: list[ttk.Widget] = []
         self._marks: list[ttk.Frame] = []
         self._callbacks: list[abc.Callable[[], Any]] = []
+        self._settled = False
         content.rowconfigure(0, weight=1)
         content.columnconfigure(0, weight=1)
 
@@ -886,9 +887,23 @@ class NavBar:
         self._show(self._var.get())
         return index
 
+    def settle(self) -> None:
+        """
+        From now on, only the current page is on the window. Until then they're all there,
+        behind each other, so that the size the window needs can be measured.
+        """
+        self._settled = True
+        self._show(self._var.get())
+
     def _show(self, index: int) -> None:
         if 0 <= index < len(self._pages):
+            self._pages[index].grid()
             self._pages[index].tkraise()
+            if self._settled:
+                # covering a page isn't enough: Tab would still go through its widgets
+                for i, page in enumerate(self._pages):
+                    if i != index:
+                        page.grid_remove()
         for i, mark in enumerate(self._marks):
             mark.configure(style="NavMarkOn.TFrame" if i == index else "NavMark.TFrame")
 
@@ -1746,7 +1761,7 @@ class PlatformCard:
         # the status shares its row with the channel picker, when that's shown
         width = getattr(self, "_text_width", 0)
         if width:
-            wrap_to(self._status_label, width - (370 if self._picker.winfo_ismapped() else 0))
+            wrap_to(self._status_label, width - (370 if self._picker.winfo_manager() else 0))
 
     # chip and status
     def set_chip_map(self, mapping: dict[str, str]) -> None:
@@ -2039,7 +2054,7 @@ class ConsoleOutput:
         self._text = tk.Text(
             frame,
             width=40,
-            height=6,
+            height=3,  # the least it shrinks to; it takes all the spare height
             wrap="word",
             state="disabled",
             relief="flat",
@@ -2544,6 +2559,7 @@ class TrayIcon:
             self.icon.visible = False
         # coming back from the tray is a glance at both platforms, whatever page was left open
         self._manager.nav.select(self._manager.OVERVIEW_TAB)
+        self._manager._overview_page.to_top()
         self._manager._root.deiconify()
 
     def notify(
@@ -3857,6 +3873,117 @@ class ScrollFrame:
         self.canvas.configure(background=palette.ground)
 
 
+class ScrollPage:
+    """
+    A page that fills the window, and scrolls once the window is too short for its content.
+    The scrollbar only shows up then, in the window's side padding, so it never takes width
+    from the content. Put the content in .inner.
+    """
+    def __init__(self, manager: GUIManager, master: ttk.Widget, gutter: ttk.Widget):
+        """
+        gutter: the widget with the side padding, that the scrollbar is drawn over.
+        """
+        self.frame = frame = ttk.Frame(master)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        self.canvas = canvas = tk.Canvas(
+            frame, highlightthickness=0, borderwidth=0, takefocus=False, yscrollincrement=20
+        )
+        canvas.grid(column=0, row=0, sticky="nsew")
+        self._scroll = ttk.Scrollbar(gutter, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=self._scroll.set)
+        self.inner = inner = ttk.Frame(canvas)
+        self._window = canvas.create_window(0, 0, anchor="nw", window=inner)
+        self._pending: str | None = None
+        self._overflows = False
+        canvas.bind("<Configure>", self._schedule)
+        # the content can change while another page is shown
+        canvas.bind("<Map>", self._schedule)
+        root = manager._root
+        # NOTE: These are bound to the window, and not with bind_all,
+        # because the other scrolling areas bind and unbind the wheel there
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            root.bind(sequence, self._on_wheel, add="+")
+        root.bind("<<TraverseIn>>", self._on_traverse, add="+")
+
+    def watch(self) -> None:
+        """
+        Call once the content is in place, to follow the height it needs.
+        """
+        self.inner.bind("<Configure>", self._schedule, add="+")
+        for child in self.inner.winfo_children():
+            # whatever needs more or less room moves or resizes these
+            child.bind("<Configure>", self._schedule, add="+")
+            child.bind("<Unmap>", self._schedule, add="+")
+
+    def request_size(self) -> None:
+        # ask for all the room the content needs
+        self.canvas.configure(
+            width=self.inner.winfo_reqwidth(), height=self.inner.winfo_reqheight()
+        )
+
+    def _schedule(self, event: tk.Event[tk.Misc] | None = None) -> None:
+        if self._pending is None:
+            self._pending = self.canvas.after_idle(self._fit)
+
+    def _fit(self) -> None:
+        self._pending = None
+        canvas = self.canvas
+        width, view = canvas.winfo_width(), canvas.winfo_height()
+        if width <= 1 or view <= 1:
+            # not on the window yet
+            return
+        height = max(view, self.inner.winfo_reqheight())
+        canvas.itemconfigure(self._window, width=width, height=height)
+        canvas.configure(scrollregion=(0, 0, width, height))
+        self._overflows = height > view
+        if self._overflows:
+            self._scroll.place(in_=canvas, relx=1.0, x=4, y=0, relheight=1.0)
+            self._scroll.lift()
+        else:
+            canvas.yview_moveto(0)
+            self._scroll.place_forget()
+
+    def to_top(self) -> None:
+        self.canvas.yview_moveto(0)
+
+    def _contains(self, widget: tk.Misc | None) -> bool:
+        return widget is not None and f"{widget}.".startswith(f"{self.inner}.")
+
+    def _on_wheel(self, event: tk.Event[tk.Misc]) -> None:
+        if not self._overflows or not self.canvas.winfo_viewable():
+            return
+        under = self.canvas.winfo_containing(event.x_root, event.y_root)
+        if not self._contains(under):
+            return
+        if isinstance(under, (tk.Text, tk.Listbox)) and under.yview() != (0.0, 1.0):
+            # it scrolls by itself
+            return
+        up = getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0
+        self.canvas.yview_scroll(-3 if up else 3, "units")
+
+    def _on_traverse(self, event: tk.Event[tk.Misc]) -> None:
+        # bring what the Tab key moved to into view
+        widget = event.widget
+        if not self._overflows or not self._contains(widget):
+            return
+        margin = 12
+        view = self.canvas.winfo_height()
+        top = widget.winfo_rooty() - self.inner.winfo_rooty() - margin
+        bottom = top + widget.winfo_height() + 2 * margin
+        current = self.canvas.canvasy(0)
+        if top < current or bottom - top > view:
+            target = top
+        elif bottom > current + view:
+            target = bottom - view
+        else:
+            return
+        self.canvas.yview_moveto(max(target, 0) / self.inner.winfo_height())
+
+    def configure_theme(self, palette: Palette) -> None:
+        self.canvas.configure(background=palette.ground)
+
+
 class _KickVars(TypedDict):
     enabled: IntVar
     login: StringVar
@@ -4886,7 +5013,8 @@ class GUIManager:
         tray_frame = ttk.Frame(top)
         tray_frame.grid(column=3, row=0, sticky="e")
         self.tray = TrayIcon(self, tray_frame)
-        overview = ttk.Frame(content)
+        self._overview_page = ScrollPage(self, content, root_frame)
+        overview = self._overview_page.inner
         campaigns = ttk.Frame(content)
         settings_page = ttk.Frame(content)
         help_page = ttk.Frame(content)
@@ -4919,7 +5047,7 @@ class GUIManager:
         self.kick_card = PlatformCard(self, overview, platform="kick", title="Kick")
         self.kick_card.frame.grid(column=1, row=2, sticky="nsew", padx=(7, 0), pady=(12, 0))
         # under each team panel, its own activity log
-        overview.rowconfigure(3, weight=1, minsize=170)
+        overview.rowconfigure(3, weight=1)
         twitch_bottom = ttk.Frame(overview, style="Panel.TFrame", padding=(14, 10, 14, 14))
         twitch_bottom.grid(column=0, row=3, sticky="nsew", padx=(0, 7), pady=(12, 0))
         twitch_bottom.columnconfigure(0, weight=1)
@@ -4984,20 +5112,34 @@ class GUIManager:
         self.campaign_tabs.add_view_event(self.inv._on_tab_switched)
 
         # Settings: the app, Twitch and Kick, side by side
-        for column in range(3):
-            settings_page.columnconfigure(column, weight=1, uniform="settings")
+        settings_page.columnconfigure(0, weight=1)
         settings_page.rowconfigure(0, weight=1)
-        app_column = settings_column(settings_page, title=_("gui", "settings", "app"), plate="App")
+        self._settings_page = ScrollPage(self, settings_page, root_frame)
+        self._settings_page.frame.grid(column=0, row=0, sticky="nsew")
+        settings_columns = self._settings_page.inner
+        for column in range(3):
+            settings_columns.columnconfigure(column, weight=1, uniform="settings")
+        settings_columns.rowconfigure(0, weight=1)
+        app_column = settings_column(settings_columns, title=_("gui", "settings", "app"), plate="App")
         app_column.grid(column=0, row=0, sticky="nsew", padx=(0, 7))
         twitch_column = settings_column(
-            settings_page, title=_("gui", "tabs", "twitch"), plate="Twitch"
+            settings_columns, title=_("gui", "tabs", "twitch"), plate="Twitch"
         )
         twitch_column.grid(column=1, row=0, sticky="nsew", padx=7)
-        kick_column = settings_column(settings_page, title=_("gui", "tabs", "kick"), plate="Kick")
+        kick_column = settings_column(
+            settings_columns, title=_("gui", "tabs", "kick"), plate="Kick"
+        )
         kick_column.grid(column=2, row=0, sticky="nsew", padx=(7, 0))
-        # one reload for both platforms, under both of their columns
-        reload_bar = ttk.Frame(settings_page, style="Panel.TFrame", padding=(18, 12))
-        reload_bar.grid(column=1, row=1, columnspan=2, sticky="ew", padx=(7, 0), pady=(12, 0))
+        # one reload for both platforms, under both of their columns; it doesn't scroll with them
+        reload_row = ttk.Frame(settings_page)
+        reload_row.grid(column=0, row=1, sticky="ew", pady=(12, 0))
+        reload_row.columnconfigure(1, weight=1)
+        # starts where the Twitch column does
+        twitch_column.bind(
+            "<Configure>", lambda e: reload_row.columnconfigure(0, minsize=e.x), add="+"
+        )
+        reload_bar = ttk.Frame(reload_row, style="Panel.TFrame", padding=(18, 12))
+        reload_bar.grid(column=1, row=0, sticky="ew")
         reload_bar.columnconfigure(0, weight=1)
         self._reload_label = reload_label = ttk.Label(
             reload_bar,
@@ -5041,13 +5183,19 @@ class GUIManager:
         self.websockets = self.help.websockets
 
         for page, name in (
-            (overview, _("gui", "tabs", "overview")),
+            (self._overview_page.frame, _("gui", "tabs", "overview")),
             (campaigns, _("gui", "tabs", "campaigns")),
             (settings_page, _("gui", "tabs", "settings")),
             (help_page, _("gui", "tabs", "help")),
         ):
             self.nav.add(page, name=name)
         self.nav.select(self.OVERVIEW_TAB)
+        for page in (self._overview_page, self._settings_page):
+            page.watch()
+            self.nav.add_view_event(page.to_top)
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            # scrolling the page over a combobox must not change what it's set to
+            root.unbind_class("TCombobox", sequence)
 
         def step_page(amount: int, event: tk.Event[tk.Misc]) -> str:
             self.nav.step(amount)
@@ -5103,15 +5251,27 @@ class GUIManager:
         # clamp minimum window size - measured with the theme applied, as its fonts,
         # paddings and wrap widths decide how much room everything needs
         root.update_idletasks()
+        for page in (self._overview_page, self._settings_page):
+            page.request_size()
+        root.update_idletasks()
         # at least MIN_WIDTH wide, or wider if the content needs it (translations, scaling)
         min_width = max(root.winfo_reqwidth(), self.MIN_WIDTH)
-        root.minsize(width=min_width, height=root.winfo_reqheight())
+        # the pages scroll when the window is too short for them
+        root.minsize(width=min_width, height=self.MIN_HEIGHT)
         # Give the window a size of its own. Left alone, Tk resizes the window to whatever
         # its content asks for, every time that changes - text wrapping to the window's width
         # can then keep resizing it. A bit of extra height leaves room for the problem strip.
         width = min_width
-        height = max(root.winfo_reqheight(), min(900, root.winfo_screenheight() - 80))
+        # The screen's height is less the taskbar and the window's title.
+        wanted = max(root.winfo_reqheight(), 900)
+        available = root.winfo_screenheight() - 80
+        height = max(min(wanted, available), self.MIN_HEIGHT)
         root.geometry(f"{width}x{height}")
+        if wanted > available:
+            # it takes all of the screen's height, so it has to start at the top
+            root.geometry(f"+{max((root.winfo_screenwidth() - width) // 2, 0)}+0")
+        self.nav.settle()
+        self.campaign_tabs.settle()
         # stay hidden in tray if needed, otherwise show the window when everything's ready
         if self._twitch.settings.tray and sys.platform != "darwin":
             # NOTE: this starts the tray icon thread
@@ -5321,6 +5481,7 @@ class GUIManager:
 
     # the narrowest the window can be made (wider if the content needs it)
     MIN_WIDTH = 1250
+    MIN_HEIGHT = 600
 
     def check_suggestions(self) -> None:
         """
@@ -5794,6 +5955,8 @@ class GUIManager:
             listbox.config(font=fonts["body"])
         self.kick.configure_theme(p)
         self.help.scroll.configure_theme(p)
+        self._overview_page.configure_theme(p)
+        self._settings_page.configure_theme(p)
         self.inv.configure_theme(palette=p)
         self.inv.refresh()
         self.scorebug.redraw()
