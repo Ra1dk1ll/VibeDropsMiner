@@ -3915,9 +3915,14 @@ class KickTab:
         )
         self._token_entry.grid(column=0, row=4, sticky="ew")
         self._token_entry.bind("<Return>", lambda e: self._use_token())
-        ttk.Button(
+        token_button = ttk.Button(
             account, text=_("gui", "kick", "token_use"), command=self._use_token
-        ).grid(column=1, row=4, sticky="ew", padx=(6, 0))
+        )
+        token_button.grid(column=1, row=4, sticky="ew", padx=(6, 0))
+        # the ways to log in, only shown while logged out
+        self._login_widgets: tuple[ttk.Widget, ...] = (
+            self._login_button, token_label, self._token_entry, token_button
+        )
         drops_link = LinkLabel(
             account,
             link="https://kick.com/drops",
@@ -4064,10 +4069,14 @@ class KickTab:
         self._logged_in = username is not None
         if username is not None:
             text = _("gui", "kick", "logged_in").format(user=username)
+            for widget in self._login_widgets:
+                widget.grid_remove()
             self._logout_button.config(state="normal")
             self._manager.alerts.hide("kick_login")
         else:
             text = status or _("gui", "kick", "logged_out")
+            for widget in self._login_widgets:
+                widget.grid()
             self._logout_button.config(state="disabled")
             self._logout_confirm.cancel()
         self._vars["login"].set(text)

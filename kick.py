@@ -711,6 +711,9 @@ class KickMiner:
                     self._save_cookies()
                 else:
                     self._save_cookies()
+                    # drop any extra login presses, or they'd open the browser after a log out
+                    while not self._login_queue.empty():
+                        self._login_queue.get_nowait()
                     self._gui.set_login(self.username)
                     self._print(_("kick", "logged_in").format(user=self.username))
                     return
