@@ -1073,6 +1073,7 @@ class LoginForm:
         by itself and the button only says it's done; otherwise it (re)opens the browser.
         """
         self._confirm.clear()
+        self.update(_("gui", "login", "required"), None)
         alerts = self._manager.alerts
         if browser_open:
             message = _("gui", "alerts", "twitch_login_browser")
@@ -1137,6 +1138,7 @@ class LoginForm:
         webopen(page_url)
 
     def update(self, status: str, user_id: int | None):
+        self.logged_in: bool = user_id is not None
         if user_id is not None:
             text = _("gui", "card", "account_id").format(status=status, user_id=user_id)
             self.account = _("gui", "account", "status_id").format(
@@ -5109,9 +5111,12 @@ class GUIManager:
         tasks = [asyncio.ensure_future(coro), asyncio.ensure_future(self._close_requested.wait())]
         done: set[asyncio.Task[Any]]
         pending: set[asyncio.Task[Any]]
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # NOTE: asyncio.wait leaves the tasks running, even if it's cancelled itself
+            for task in tasks:
+                task.cancel()
         if self._close_requested.is_set():
             raise ExitRequest()
         return await next(iter(done))

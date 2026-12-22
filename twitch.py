@@ -127,7 +127,6 @@ class _AuthState:
         gui_print = self._twitch.gui.print
         login_form: LoginForm = self._twitch.gui.login
         client_info: ClientInfo = self._twitch._client_type
-        coro_unless_closed = self._twitch.gui.coro_unless_closed
 
         if client_info.CLIENT_ID != ClientType.ANDROID_APP.CLIENT_ID:
             # NOTE: The ANDROID_APP client uses "https://www.twitch.tv/" exactly
@@ -137,12 +136,14 @@ class _AuthState:
             raise RuntimeError("Browser login has only been tested for the ANDROID_APP client")
 
         while True:
+            login_form.update(_("gui", "login", "logging_in"), None)
             gui_print(_("login", "browser", "startup"))
             # login_data = await login_form.ask_login()
             browser: zendriver.Browser | None = None
             try:
-                browser = await zendriver.start()
-                await browser.get(
+                # NOTE: the default is to give up after 2.5s, but a cold start can take longer
+                browser = await zendriver.start(browser_connection_max_tries=80)
+                tab = await browser.get(
                     f"https://www.twitch.tv/login?client_id={client_info.CLIENT_ID}&"
                     f"redirect_params=client_id%3D{client_info.CLIENT_ID}%26"
                     "redirect_uri%3Dhttps%253A%252F%252Fwww.twitch.tv%252F%26response_type%3Dtoken"
@@ -164,37 +165,62 @@ class _AuthState:
 
                 # wait for the user to navigate away from the URL, indicating successful login;
                 # alternatively, they can press on the login button again
-                async def url_waiter(browser=browser):
+                # NOTE: Twitch's page can drop the token from its URL right after loading,
+                # so the navigation events are watched too, instead of only checking the URL
+                found: list[str] = []
+
+                def check_url(url: str, found: list[str] = found) -> None:
+                    match = re.match(
+                        r'https://www\.twitch\.tv/[^#]*#(?:.*&)?access_token=(\w+)', url, re.I
+                    )
+                    if match is not None:
+                        found.append(match.group(1))
+
+                def on_navigated(event: zendriver.cdp.page.FrameNavigated) -> None:
+                    # the fragment is reported separately, and includes the '#'
+                    check_url(event.frame.url + (event.frame.url_fragment or ''))
+
+                tab.add_handler(zendriver.cdp.page.FrameNavigated, on_navigated)
+                await tab.send(zendriver.cdp.page.enable())
+
+                async def url_waiter(browser=browser, found=found, check_url=check_url):
                     while (
-                        await browser.test_connection()
+                        not found
+                        and await browser.test_connection()
                         and browser.main_tab is not None
-                        and not str(browser.main_tab.url).startswith(
-                            "https://www.twitch.tv/#access_token="
-                        )
                     ):
-                        await asyncio.sleep(0.5)
+                        check_url(str(browser.main_tab.url))
+                        if not found:
+                            await asyncio.sleep(0.5)
 
                 gui_print(_("login", "browser", "login_to_complete"))
                 await first_to_complete([
                     url_waiter(),
-                    coro_unless_closed(login_form.wait_for_login_press(browser_open=True)),
+                    login_form.wait_for_login_press(browser_open=True),
                 ])
 
+                if found:
+                    login_form.update(_("gui", "login", "logging_in"), None)
+                    return found[-1]
                 # check if the browser window is still open
                 if await browser.test_connection() and browser.main_tab is not None:
-                    match = re.search(r'#access_token=(\w+)', str(browser.main_tab.url), re.I)
-                    if match is not None:
-                        return match.group(1)
                     gui_print(_("login", "browser", "no_token"))
                 else:
                     gui_print(_("login", "browser", "closed_window"))
             except FileNotFoundError:
                 gui_print(_("login", "browser", "not_found"))
+            except ExitRequest:
+                raise
+            except Exception:
+                # the browser didn't start, or went away in the middle of something
+                logger.exception("Twitch browser login failed")
+                gui_print(_("login", "browser", "failed"))
             finally:
                 if browser is not None:
-                    await browser.stop()
+                    with suppress(Exception):
+                        await browser.stop()
                     browser = None
-            await coro_unless_closed(login_form.wait_for_login_press())
+            await login_form.wait_for_login_press()
 
     async def _oauth_login(self) -> str:
         login_form: LoginForm = self._twitch.gui.login

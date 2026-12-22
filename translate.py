@@ -51,6 +51,7 @@ class BrowserMessages(TypedDict):
     no_token: str
     closed_window: str
     not_found: str
+    failed: str
 
 
 class LoginMessages(TypedDict):
@@ -431,6 +432,10 @@ default_translation: Translation = {
             "not_found": (
                 "No compatible browser could be found. "
                 "Please install a compatible browser (Chrome, Edge, or Brave) and try again."
+            ),
+            "failed": (
+                "The login browser didn't open, or stopped responding. "
+                "Press Log in to try again."
             ),
         },
         "error_code": "Login error code: {error_code}",

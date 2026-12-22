@@ -186,6 +186,9 @@ if __name__ == "__main__":
             client.gui.tray.show_stopped()
             client.print(_("status", "terminated"))
             client.gui.status.update(_("gui", "status", "terminated"))
+            if not client.gui.login.logged_in:
+                # it stopped in the middle of logging in
+                client.gui.login.update(_("gui", "login", "logged_out"), None)
             # notify the user about the closure
             client.gui.grab_attention(sound=True)
         await client.gui.wait_until_closed()
