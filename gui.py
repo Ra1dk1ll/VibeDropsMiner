@@ -1105,6 +1105,15 @@ class LoginForm:
     def press(self) -> None:
         self._confirm.set()
 
+    def announce(self) -> None:
+        """
+        Say that Twitch needs a login, also outside of the window if it's hidden.
+        """
+        message = _("gui", "alerts", "twitch_login")
+        self._manager.print(message)
+        if not self._manager._root.winfo_viewable():
+            self._manager.tray.notify(message, _("gui", "tabs", "twitch"))
+
     async def ask_login(self) -> LoginData:
         self.update(_("gui", "login", "required"), None)
         # ensure the window isn't hidden into tray when this runs

@@ -135,7 +135,10 @@ class _AuthState:
             # but this would have to be tested first. This below is a reminder to do that first.
             raise RuntimeError("Browser login has only been tested for the ANDROID_APP client")
 
+        # the browser only opens once the user asks for it
+        login_form.announce()
         while True:
+            await login_form.wait_for_login_press()
             login_form.update(_("gui", "login", "logging_in"), None)
             gui_print(_("login", "browser", "startup"))
             # login_data = await login_form.ask_login()
@@ -220,7 +223,6 @@ class _AuthState:
                     with suppress(Exception):
                         await browser.stop()
                     browser = None
-            await login_form.wait_for_login_press()
 
     async def _oauth_login(self) -> str:
         login_form: LoginForm = self._twitch.gui.login
