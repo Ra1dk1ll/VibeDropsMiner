@@ -108,6 +108,9 @@ jobs:
 
   macos:
     name: macOS
+    # NOTE: GitHub often has no macOS runner free, which cancels this job after 15 minutes.
+    # It'd fail pull requests that have nothing wrong with them, so it's not run there.
+    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     needs:
       - validate
@@ -306,7 +309,14 @@ jobs:
 
   update_releases_page:
     name: Upload builds to Releases
-    if: github.event_name != 'pull_request'
+    # The macOS build is included if there is one, but the others are published without it too.
+    # NOTE: always() is what lets this run after a failed or cancelled macOS job
+    if: >-
+      always()
+      && github.event_name != 'pull_request'
+      && needs.windows.result == 'success'
+      && needs.linux-pyinstaller.result == 'success'
+      && needs.linux-appimage.result == 'success'
     needs:
       - windows
       - linux-pyinstaller
