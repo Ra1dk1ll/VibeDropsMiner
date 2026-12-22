@@ -50,9 +50,15 @@ async def first_to_complete(coros: abc.Iterable[abc.Coroutine[Any, Any, _T]]) ->
     tasks = [asyncio.ensure_future(coro) for coro in coros]
     done: set[asyncio.Task[Any]]
     pending: set[asyncio.Task[Any]]
-    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    for task in pending:
-        task.cancel()
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        # NOTE: asyncio.wait leaves the tasks running, even if it's cancelled itself
+        for task in tasks:
+            task.cancel()
+    if pending:
+        # let the cancelled ones finish their cleanup first
+        await asyncio.wait(pending)
     return await next(iter(done))
 
 

@@ -108,6 +108,9 @@ jobs:
 
   macos:
     name: macOS
+    # NOTE: GitHub often has no macOS runner free, which cancels this job after 15 minutes.
+    # It'd fail pull requests that have nothing wrong with them, so it's not run there.
+    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     needs:
       - validate
@@ -307,11 +310,11 @@ jobs:
   update_releases_page:
     name: Upload builds to Releases
     if: github.event_name != 'pull_request'
+    # NOTE: This doesn't wait for the macOS build, which is added by its own job below
     needs:
       - windows
       - linux-pyinstaller
       - linux-appimage
-      - macos
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -355,3 +358,30 @@ jobs:
           prerelease: true
           removeArtifacts: true
           tag: dev-build
+
+  add_macos_to_release:
+    name: Add the macOS build to Releases
+    if: github.event_name != 'pull_request'
+    needs:
+      - macos
+      - update_releases_page
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download the macOS build
+        uses: actions/download-artifact@v4
+        with:
+          name: VibeDropsMiner.MacOS
+
+      - name: Add it to the dev build release
+        run: |
+          # a newer commit may have replaced the release while this one waited for a runner
+          if gh release view dev-build --repo "$GITHUB_REPOSITORY" --json body --jq .body | grep -qF "$GITHUB_SHA"; then
+            gh release upload dev-build VibeDropsMiner.MacOS.zip --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            echo "The release is from a different commit; not adding this build to it"
+          fi
+        env:
+          GITHUB_TOKEN: ${{github.token}}

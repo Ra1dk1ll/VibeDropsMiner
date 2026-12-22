@@ -304,7 +304,7 @@ A stack of full-width rows above the scorebug, problems first then notes, at mos
 ### Buttons
 - **Default `TButton`:** Raised fill, ink text, square, 5px 12px padding, flat. Hover Select, pressed Rule, disabled Well with Faint text; focus draws a Link-coloured 1px border.
 - **`Accent.TButton`:** ink fill, panel-coloured bold text; the one action needed now (alert fixes, Reload, Turn on). Hover and pressed go to Muted.
-- **`Danger.TButton`:** default fill with danger-red bold text, for the one destructive action (invalidating the login token, in Help).
+- **`Danger.TButton`:** default fill with danger-red bold text, for the one destructive action: confirming Log out in a platform's Account block on Settings. Log out first swaps its buttons for the question, this red Log out and Cancel (`ConfirmRow`), never a modal.
 - **`Icon.TButton`:** default fill, 6px 7px padding, a 16px line icon; stacked 4px apart beside list editors.
 
 ### Navigation

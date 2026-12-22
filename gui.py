@@ -1067,17 +1067,29 @@ class LoginForm:
         if token or clear_all:
             self._token_entry.clear()
 
-    async def wait_for_login_press(self) -> None:
+    async def wait_for_login_press(self, *, browser_open: bool = False) -> None:
+        """
+        Wait for the login button. With the login browser open, the miner notices the login
+        by itself and the button only says it's done; otherwise it (re)opens the browser.
+        """
         self._confirm.clear()
+        self.update(_("gui", "login", "required"), None)
         alerts = self._manager.alerts
+        if browser_open:
+            message = _("gui", "alerts", "twitch_login_browser")
+            action = _("gui", "alerts", "logged_in_check")
+        else:
+            message = _("gui", "alerts", "twitch_login")
+            action = _("gui", "alerts", "login")
         try:
-            self._button.config(state="normal")
+            self._button.config(state="normal", text=action)
             self._button.grid()
-            self._card.set_chip("login")
+            self._manager.settings.set_twitch_login(action)
+            self._card.set_chip("login", problem=_("gui", "card", "waiting_login"))
             alerts.show(
                 "twitch_login",
-                _("gui", "alerts", "twitch_login"),
-                action=_("gui", "alerts", "login"),
+                message,
+                action=action,
                 command=self._confirm.set,
                 platform="twitch",
                 urgent=True,
@@ -1087,7 +1099,20 @@ class LoginForm:
             alerts.hide("twitch_login")
             self._button.config(state="disabled")
             self._button.grid_remove()
+            self._manager.settings.set_twitch_login(None)
             self._card.set_chip(None)
+
+    def press(self) -> None:
+        self._confirm.set()
+
+    def announce(self) -> None:
+        """
+        Say that Twitch needs a login, also outside of the window if it's hidden.
+        """
+        message = _("gui", "alerts", "twitch_login")
+        self._manager.print(message)
+        if not self._manager._root.winfo_viewable():
+            self._manager.tray.notify(message, _("gui", "tabs", "twitch"))
 
     async def ask_login(self) -> LoginData:
         self.update(_("gui", "login", "required"), None)
@@ -1127,12 +1152,21 @@ class LoginForm:
         webopen(page_url)
 
     def update(self, status: str, user_id: int | None):
+        self.logged_in: bool = user_id is not None
         if user_id is not None:
             text = _("gui", "card", "account_id").format(status=status, user_id=user_id)
+            self.account = _("gui", "account", "status_id").format(
+                status=status, user_id=user_id
+            )
         else:
             text = _("gui", "card", "account").format(status=status)
+            self.account = status
         self._var.set(text)
         self._manager.scorebug.update("twitch", sub=status)
+        # the same line, in the account block on the Settings page
+        settings = getattr(self._manager, "settings", None)
+        if settings is not None:
+            settings.set_twitch_account(self.account, logged_in=self.logged_in)
 
 
 def format_duration(minutes: int, seconds: int = 0) -> str:
@@ -1414,6 +1448,10 @@ class AlertStrip:
         self._expanded = True
         self._rebuild()
 
+    def _collapse(self) -> None:
+        self._expanded = False
+        self._rebuild()
+
     def show(
         self,
         key: str,
@@ -1473,7 +1511,10 @@ class AlertStrip:
         urgent = sum(1 for _key, alert in alerts if alert[4] == self.URGENT)
         shown = max(self.MAX_ROWS, urgent)
         hidden = 0
-        if not self._expanded and len(alerts) > shown:
+        if len(alerts) <= shown:
+            # nothing to fold: the next overflow starts folded again
+            self._expanded = False
+        elif not self._expanded:
             hidden = len(alerts) - shown
             alerts = alerts[:shown]
         for row, (key, (text, action, command, note, _rank)) in enumerate(alerts):
@@ -1503,17 +1544,20 @@ class AlertStrip:
                     command=partial(self._dismissed, key),
                     style="Icon.TButton",
                 ).grid(column=3, row=0, sticky="e", padx=(6, 0))
-        if hidden:
-            # the "+N more" row takes the tint of the row above it
+        if hidden or self._expanded:
+            # "+N more" folds out the rest, "Show fewer" folds them back;
+            # the row takes the tint of the row above it
             last_note = alerts[-1][1][3]
             more = ttk.Frame(
                 frame, style="Note.TFrame" if last_note else "Alert.TFrame",
                 padding=(40, 0, 14, 8),
             )
             more.grid(column=0, row=len(alerts), sticky="ew")
-            ttk.Button(
-                more, text=_("gui", "card", "more").format(amount=hidden), command=self._expand
-            ).grid(column=0, row=0, sticky="w")
+            if hidden:
+                text, command = _("gui", "card", "more").format(amount=hidden), self._expand
+            else:
+                text, command = _("gui", "alerts", "fewer"), self._collapse
+            ttk.Button(more, text=text, command=command).grid(column=0, row=0, sticky="w")
         frame.grid()
 
 
@@ -1585,8 +1629,11 @@ class PlatformCard:
         status_row = ttk.Frame(body, style="Panel.TFrame")
         status_row.grid(column=0, row=6, sticky="ew")
         status_row.columnconfigure(0, weight=1)
+        # the status, or while the chip shows a problem, the problem
+        self._status_shown = StringVar(body)
+        self._problem: str | None = None
         self._status_label = ttk.Label(
-            status_row, textvariable=self.status_var, style="Panel.TLabel", wraplength=240
+            status_row, textvariable=self._status_shown, style="Panel.TLabel", wraplength=240
         )
         self._status_label.grid(column=0, row=0, sticky="w")
         # the channel being watched, and the others it could switch to
@@ -1614,6 +1661,7 @@ class PlatformCard:
         self._picker_button.grid(column=1, row=0, sticky="e", padx=(6, 0))
         self._picker_box.grid(column=0, row=0, sticky="e")
         self._picker.grid_remove()
+        self._picker_wanted: bool = False
         self._picker_labels: list[str] = []
         self._picker_current: int | None = None
         self._on_switch: abc.Callable[[int], Any] | None = None
@@ -1638,6 +1686,7 @@ class PlatformCard:
         if not labels:
             self._picker_labels = []
             self._picker_current = None
+            self._picker_wanted = False
             self._picker.grid_remove()
             return
         picked = self._picker_var.get()
@@ -1652,7 +1701,8 @@ class PlatformCard:
             # show the channel being watched, unless the user is picking another one
             self._picker_var.set(labels[current] if current is not None else '')
         self._picker_changed()
-        self._picker.grid()
+        self._picker_wanted = True
+        self._update_chip()
 
     def _widen_popdown(self) -> None:
         """
@@ -1687,11 +1737,16 @@ class PlatformCard:
             self._on_switch(self._picker_labels.index(picked))
 
     def _wrap(self, event: tk.Event[ttk.Frame]) -> None:
-        width = event.width - 36 - WRAP_SLACK
+        width = self._text_width = event.width - 36 - WRAP_SLACK
         for label in (self._game_label, self._campaign_label, self._campaign_line):
             wrap_to(label, width)
-        # the status shares its row with the channel picker
-        wrap_to(self._status_label, width - 370)
+        self._wrap_status()
+
+    def _wrap_status(self) -> None:
+        # the status shares its row with the channel picker, when that's shown
+        width = getattr(self, "_text_width", 0)
+        if width:
+            wrap_to(self._status_label, width - (370 if self._picker.winfo_ismapped() else 0))
 
     # chip and status
     def set_chip_map(self, mapping: dict[str, str]) -> None:
@@ -1702,9 +1757,16 @@ class PlatformCard:
         self._chip_map = mapping
         self._update_chip()
 
-    def set_chip(self, chip: str | None) -> None:
+    def set_chip(self, chip: str | None, *, problem: str | None = None) -> None:
+        """
+        Force the chip (None goes back to the status's own); problem is what the status line
+        says meanwhile, if the status itself doesn't say it.
+        """
         self._chip_override = chip
+        self._problem = problem if chip is not None else None
         self._update_chip()
+
+    TROUBLE = ("error", "login")
 
     def _update_chip(self) -> None:
         status = self.status_var.get()
@@ -1712,6 +1774,16 @@ class PlatformCard:
         if chip is None:
             chip = "mining" if self._showing else ("busy" if status else "idle")
         self._scorebug.update(self.platform, chip=chip, enabled=self._enabled)
+        # a problem is what the status line says, in red, and there's no channel to switch
+        # to meanwhile: the panel can't say "Watching" while the chip says Error
+        trouble = chip in self.TROUBLE
+        self._status_shown.set((self._problem if trouble else None) or status)
+        self._status_label.configure(style="PanelDanger.TLabel" if trouble else "Panel.TLabel")
+        if self._picker_wanted and not trouble:
+            self._picker.grid()
+        else:
+            self._picker.grid_remove()
+        self._status_label.after_idle(self._wrap_status)
 
     def set_status(self, text: str) -> None:
         self.status_var.set(text)
@@ -2470,6 +2542,8 @@ class TrayIcon:
         if self.icon is not None:
             # self.stop()
             self.icon.visible = False
+        # coming back from the tray is a glance at both platforms, whatever page was left open
+        self._manager.nav.select(self._manager.OVERVIEW_TAB)
         self._manager._root.deiconify()
 
     def notify(
@@ -2992,18 +3066,6 @@ class InventoryOverview:
         self.update_progress(drop, label)
 
 
-def proxy_validate(entry: PlaceholderEntry, settings: Settings) -> bool:
-    raw_url = entry.get().strip()
-    entry.replace(raw_url)
-    url = URL(raw_url)
-    valid = url.host is not None and url.port is not None
-    if not valid:
-        entry.clear()
-        url = URL()
-    settings.proxy = url
-    return valid
-
-
 class _SettingsVars(TypedDict):
     tray: IntVar
     twitch_enabled: IntVar
@@ -3043,6 +3105,53 @@ def follow_width(label: ttk.Label, container: ttk.Widget, *, margin: int = 0) ->
         wrap_to(label, event.width - margin - WRAP_SLACK)
 
     container.bind("<Configure>", wrap, add="+")
+
+
+class ConfirmRow:
+    """
+    Asks before an action that can't be taken back, in place: pressing the action swaps
+    its row of buttons for the question, the action in red, and Cancel.
+    """
+    def __init__(
+        self,
+        replaces: ttk.Widget,
+        *,
+        question: str,
+        action: str,
+        command: abc.Callable[[], Any],
+    ):
+        self._replaces = replaces
+        self._command = command
+        self.frame = frame = ttk.Frame(replaces.master, style="Panel.TFrame")
+        label = ttk.Label(
+            frame, text=question, style="Panel.TLabel", wraplength=270, justify="left"
+        )
+        label.grid(column=0, row=0, columnspan=2, sticky="w")
+        follow_width(label, frame)
+        ttk.Button(
+            frame, text=action, style="Danger.TButton", command=self._confirm
+        ).grid(column=0, row=1, sticky="w", padx=(0, 6), pady=(8, 0))
+        ttk.Button(
+            frame, text=_("gui", "account", "cancel"), command=self.cancel
+        ).grid(column=1, row=1, sticky="w", pady=(8, 0))
+        # take the place of the buttons it replaces while asking
+        place = {
+            key: value for key, value in replaces.grid_info().items() if key != "in"
+        }
+        frame.grid(**place)
+        frame.grid_remove()
+
+    def ask(self) -> None:
+        self._replaces.grid_remove()
+        self.frame.grid()
+
+    def cancel(self) -> None:
+        self.frame.grid_remove()
+        self._replaces.grid()
+
+    def _confirm(self) -> None:
+        self.cancel()
+        self._command()
 
 
 def field_label(master: ttk.Widget, text: str, row: int, *, top: int = 14) -> None:
@@ -3218,13 +3327,24 @@ class SettingsPanel:
         self._proxy = PlaceholderEntry(
             app,
             width=18,
-            validate="focusout",
             prefill="http://",
             textvariable=self._vars["proxy"],
             placeholder="http://username:password@address:port",
         )
-        self._proxy.config(validatecommand=partial(proxy_validate, self._proxy, self._settings))
         self._proxy.grid(column=0, row=(irow := irow + 1), sticky="ew")
+        # checked when the field is left (Enter leaves it too)
+        self._proxy.bind("<FocusOut>", self._apply_proxy, add="+")
+        self._proxy.bind("<Return>", lambda event: manager._root.focus_set())
+        self._proxy_warning = ttk.Label(
+            app,
+            text=_("gui", "settings", "general", "proxy_invalid"),
+            style="PanelDanger.TLabel",
+            wraplength=270,
+            justify="left",
+        )
+        self._proxy_warning.grid(column=0, row=(irow := irow + 1), sticky="w", pady=(4, 0))
+        self._proxy_warning.grid_remove()
+        follow_width(self._proxy_warning, app)
         # Advanced
         ttk.Frame(app, style="Rule.TFrame", height=1).grid(
             column=0, row=(irow := irow + 1), sticky="ew", pady=(18, 14)
@@ -3257,7 +3377,7 @@ class SettingsPanel:
                 style="Wrap.Panel.TCheckbutton",
             ).grid(column=0, row=(irow := irow + 1), sticky="w", pady=3)
 
-        # Twitch column: mining on or off, the game lists and the reload
+        # Twitch column: mining on or off, the account, the game lists
         ttk.Checkbutton(
             twitch,
             text=plain(_("gui", "settings", "general", "twitch_enabled")),
@@ -3265,6 +3385,42 @@ class SettingsPanel:
             command=self.update_twitch_enabled,
             style="Strong.Panel.TCheckbutton",
         ).grid(column=0, row=0, sticky="w")
+        # the same account block as Kick's
+        account = ttk.Frame(twitch, style="Panel.TFrame")
+        account.grid(column=0, row=1, sticky="ew", pady=(16, 0))
+        account.columnconfigure(0, weight=1)
+        ttk.Label(
+            account, text=_("gui", "account", "name"), style="FieldLabel.TLabel"
+        ).grid(column=0, row=0, sticky="w", pady=(0, 4))
+        login = getattr(manager, "login", None)
+        self._twitch_account = StringVar(
+            twitch, login.account if login is not None else _("gui", "login", "logged_out")
+        )
+        ttk.Label(
+            account, textvariable=self._twitch_account, style="Panel.TLabel"
+        ).grid(column=0, row=1, sticky="w")
+        buttons = ttk.Frame(account, style="Panel.TFrame")
+        buttons.grid(column=0, row=2, sticky="w", pady=(8, 0))
+        # does the same as the login button on the Overview page
+        self._twitch_login = ttk.Button(
+            buttons,
+            text=_("gui", "login", "button"),
+            command=lambda: manager.login.press(),
+            state="disabled",
+        )
+        self._twitch_login.grid(column=0, row=0, padx=(0, 6))
+        self._twitch_logout = ttk.Button(
+            buttons, text=_("gui", "account", "logout"), state="disabled"
+        )
+        self._twitch_logout.grid(column=1, row=0)
+        self._twitch_logout.grid_remove()
+        self._twitch_logout_confirm = ConfirmRow(
+            buttons,
+            question=_("gui", "account", "logout_twitch"),
+            action=_("gui", "account", "logout"),
+            command=self._logout_twitch,
+        )
+        self._twitch_logout.configure(command=self._twitch_logout_confirm.ask)
         priority, self._priority_entry, self._priority_list = list_editor(
             manager,
             twitch,
@@ -3281,8 +3437,8 @@ class SettingsPanel:
             ],
             height=6,
         )
-        priority.grid(column=0, row=1, sticky="nsew", pady=(16, 0))
-        twitch.rowconfigure(1, weight=1)
+        priority.grid(column=0, row=2, sticky="nsew", pady=(16, 0))
+        twitch.rowconfigure(2, weight=1)
         exclude, self._exclude_entry, self._exclude_list = list_editor(
             manager,
             twitch,
@@ -3293,10 +3449,60 @@ class SettingsPanel:
             on_delete=self.exclude_delete,
             height=4,
         )
-        exclude.grid(column=0, row=2, sticky="nsew", pady=(16, 0))
+        exclude.grid(column=0, row=3, sticky="nsew", pady=(16, 0))
+
+    def set_twitch_account(self, text: str, *, logged_in: bool) -> None:
+        self._twitch_account.set(text)
+        if logged_in:
+            self._twitch_login.grid_remove()
+            self._twitch_logout.grid()
+        else:
+            self._twitch_login.grid()
+            self._twitch_logout.grid_remove()
+
+    def set_twitch_login(self, action: str | None) -> None:
+        """
+        Log in can be pressed while the miner is waiting for it; action is what it says then.
+        """
+        self._twitch_login.configure(
+            text=action or _("gui", "login", "button"),
+            state="disabled" if action is None else "normal",
+        )
+
+    def set_twitch_logout(self, enabled: bool) -> None:
+        """
+        Log out is offered while logged in to Twitch.
+        """
+        self._twitch_logout.configure(state="normal" if enabled else "disabled")
+        if not enabled:
+            self._twitch_logout_confirm.cancel()
+
+    def _logout_twitch(self) -> None:
+        # sync to async bridge
+        asyncio.create_task(task_wrapper(self._revoke_twitch_token)())
+
+    async def _revoke_twitch_token(self) -> None:
+        twitch = self._manager._twitch
+        self.set_twitch_logout(False)
+        auth_state = await twitch.get_auth()
+        async with twitch.request(
+            "POST",
+            "https://id.twitch.tv/oauth2/revoke",
+            data={
+                "client_id": twitch._client_type.CLIENT_ID,
+                "token": auth_state.access_token,
+            }
+        ) as response:
+            if response.status == 200:
+                auth_state.invalidate(delete_cookies=True)
+            else:
+                logger.error(f"Failed to invalidate the auth token: {response.status}")
+        twitch.change_state(State.RESTART)
 
     def _toggle_advanced(self, name: str) -> None:
         setattr(self._settings, name, bool(self._vars[name].get()))  # type: ignore[literal-required]
+        # which campaigns can be mined changes with the next inventory fetch
+        self._manager.setting_changed()
 
     def clear_selection(self) -> None:
         self._priority_list.selection_clear(0, "end")
@@ -3441,6 +3647,8 @@ class SettingsPanel:
             self._priority_list.see("end")
             self._settings.priority.append(game_name)
             self._settings.alter()
+            # saved, but the miners only pick it up on Reload
+            self._manager.setting_changed()
             self.update_priority_choices()
         else:
             # already there, set the selection on it
@@ -3480,6 +3688,8 @@ class SettingsPanel:
         self._settings.priority.pop(idx)
         self._settings.priority.insert(insert_idx, item)
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
 
     @rechecks_alerts
     def priority_delete(self) -> None:
@@ -3489,7 +3699,37 @@ class SettingsPanel:
         self._priority_list.delete(idx)
         del self._settings.priority[idx]
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
         self.update_priority_choices()
+
+    def _apply_proxy(self, event: tk.Event[PlaceholderEntry] | None = None) -> None:
+        """
+        Save the proxy if it has an address and a port, or clear it if the field is empty.
+        Anything else stays in the field, unsaved, with a warning under it, so a typo can
+        be fixed instead of typed again.
+        """
+        entry = self._proxy
+        raw_url = entry.get().strip()
+        if raw_url in ('', "http://"):
+            # no proxy: the empty field shows its placeholder again
+            entry.clear()
+            self._settings.proxy = URL()
+            self._proxy_warning.grid_remove()
+            return
+        try:
+            url: URL | None = URL(raw_url)
+        except ValueError:
+            # like a port that isn't a number
+            url = None
+        if url is not None and url.host is not None and url.port is not None:
+            if raw_url != entry.get():
+                entry.replace(raw_url)
+            self._settings.proxy = url
+            self._proxy_warning.grid_remove()
+        else:
+            # leave the saved proxy as it was
+            self._proxy_warning.grid()
 
     def focus_proxy(self) -> None:
         self._proxy.focus_set()
@@ -3518,7 +3758,9 @@ class SettingsPanel:
         mode_name: str = self._vars["priority_mode"].get()
         for value, name in self.PRIORITY_MODES.items():
             if mode_name == name:
-                self._settings.priority_mode = value
+                if value is not self._settings.priority_mode:
+                    self._settings.priority_mode = value
+                    self._manager.setting_changed()
                 break
         # the mode decides which campaigns are wanted, and so which need linking
         self._manager.refresh_link_alerts()
@@ -3533,6 +3775,8 @@ class SettingsPanel:
         if game_name not in self._settings.exclude:
             self._settings.exclude.add(game_name)
             self._settings.alter()
+            # saved, but the miners only pick it up on Reload
+            self._manager.setting_changed()
             self.update_excluded_choices()
             # insert it alphabetically
             for i, item in enumerate(self._exclude_list.get(0, "end")):
@@ -3566,6 +3810,8 @@ class SettingsPanel:
             self._exclude_list.delete(idx)
             self._settings.exclude.discard(item)
             self._settings.alter()
+            # saved, but the miners only pick it up on Reload
+            self._manager.setting_changed()
             self.update_excluded_choices()
 
 
@@ -3682,10 +3928,16 @@ class KickTab:
             buttons, text=_("gui", "kick", "login_browser"), command=self._browser_login
         )
         self._login_button.grid(column=0, row=0, padx=(0, 6))
-        self._logout_button = ttk.Button(
-            buttons, text=_("gui", "kick", "logout"), command=self._logout, state="disabled"
-        )
+        self._logout_button = ttk.Button(buttons, text=_("gui", "kick", "logout"))
         self._logout_button.grid(column=1, row=0)
+        self._logout_button.grid_remove()
+        self._logout_confirm = ConfirmRow(
+            buttons,
+            question=_("gui", "account", "logout_kick"),
+            action=_("gui", "kick", "logout"),
+            command=self._logout,
+        )
+        self._logout_button.configure(command=self._logout_confirm.ask)
         token_label = ttk.Label(
             account,
             text=_("gui", "kick", "token_label"),
@@ -3700,9 +3952,14 @@ class KickTab:
         )
         self._token_entry.grid(column=0, row=4, sticky="ew")
         self._token_entry.bind("<Return>", lambda e: self._use_token())
-        ttk.Button(
+        token_button = ttk.Button(
             account, text=_("gui", "kick", "token_use"), command=self._use_token
-        ).grid(column=1, row=4, sticky="ew", padx=(6, 0))
+        )
+        token_button.grid(column=1, row=4, sticky="ew", padx=(6, 0))
+        # the ways to log in, only shown while logged out
+        self._login_widgets: tuple[ttk.Widget, ...] = (
+            self._login_button, token_label, self._token_entry, token_button
+        )
         drops_link = LinkLabel(
             account,
             link="https://kick.com/drops",
@@ -3849,11 +4106,16 @@ class KickTab:
         self._logged_in = username is not None
         if username is not None:
             text = _("gui", "kick", "logged_in").format(user=username)
-            self._logout_button.config(state="normal")
+            for widget in self._login_widgets:
+                widget.grid_remove()
+            self._logout_button.grid()
             self._manager.alerts.hide("kick_login")
         else:
             text = status or _("gui", "kick", "logged_out")
-            self._logout_button.config(state="disabled")
+            for widget in self._login_widgets:
+                widget.grid()
+            self._logout_button.grid_remove()
+            self._logout_confirm.cancel()
         self._vars["login"].set(text)
         self._card_account.set(_("gui", "card", "account").format(status=text))
         self._manager.scorebug.update("kick", sub=username or '')
@@ -4343,6 +4605,8 @@ class KickTab:
             return
         priority.append(game_name)
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
         self._priority_list.insert("end", game_name)
         self._priority_list.see("end")
         self.update_choices()
@@ -4364,6 +4628,8 @@ class KickTab:
         self._priority_list.see(new_idx)
         priority.insert(new_idx, priority.pop(idx))
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
 
     @rechecks_alerts
     def priority_delete(self) -> None:
@@ -4374,6 +4640,8 @@ class KickTab:
         self._priority_list.delete(idx)
         del self._settings.kick_priority[idx]
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
         self.update_choices()
 
     @rechecks_alerts
@@ -4387,6 +4655,8 @@ class KickTab:
             return
         exclude.add(game_name)
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
         self._exclude_list.delete(0, "end")
         self._exclude_list.insert("end", *sorted(exclude))
         self.update_choices()
@@ -4400,6 +4670,8 @@ class KickTab:
         self._exclude_list.delete(selection[0])
         self._settings.kick_exclude.discard(item)
         self._settings.alter()
+        # saved, but the miners only pick it up on Reload
+        self._manager.setting_changed()
         self.update_choices()
 
 
@@ -4497,45 +4769,6 @@ class HelpTab:
         # Twitch connection details (websockets)
         self.websockets = WebsocketStatus(manager, right)
         self.websockets.frame.grid(column=0, row=0, sticky="nsew", pady=(0, 12))
-        # Invalidate the auth token
-        invalidate = panel(right, 1, plain(_("gui", "help", "invalidate", "button")))
-        invalidate_text = ttk.Label(
-            invalidate,
-            text=plain(_("gui", "help", "invalidate", "text")),
-            style="PanelMuted.TLabel",
-            wraplength=300,
-            justify="left",
-        )
-        invalidate_text.grid(column=0, row=1, columnspan=2, sticky="w")
-        follow_width(invalidate_text, invalidate, margin=40)
-        self._invalidate_button: ttk.Button = ttk.Button(
-            invalidate,
-            text=_("gui", "help", "invalidate", "button"),
-            command=self.invalidate_token,
-            state="disabled",
-            style="Danger.TButton",
-        )
-        self._invalidate_button.grid(column=0, row=2, columnspan=2, sticky="w", pady=(10, 0))
-
-    def invalidate_token(self) -> None:
-        # sync to async bridge
-        asyncio.create_task(task_wrapper(self._invalidate_token)())
-
-    async def _invalidate_token(self) -> None:
-        auth_state = await self._twitch.get_auth()
-        async with self._twitch.request(
-            "POST",
-            "https://id.twitch.tv/oauth2/revoke",
-            data={
-                "client_id": self._twitch._client_type.CLIENT_ID,
-                "token": auth_state.access_token,
-            }
-        ) as response:
-            if response.status == 200:
-                auth_state.invalidate(delete_cookies=True)
-            else:
-                logger.error(f"Failed to invalidate the auth token: {response.status}")
-        self._twitch.change_state(State.RESTART)
 
 
 ##########################################
@@ -4731,13 +4964,14 @@ class GUIManager:
         )
         self.campaign_tabs.frame.grid(column=0, row=0, sticky="w")
         campaigns_header.columnconfigure(1, weight=1)
-        ttk.Button(
+        campaigns_reload = ttk.Button(
             campaigns_header,
             text=_("gui", "settings", "reload"),
             image=self.icons.get("refresh"),  # type: ignore[arg-type]
             compound="left",
             command=self.reload,
-        ).grid(column=2, row=0, sticky="e")
+        )
+        campaigns_reload.grid(column=2, row=0, sticky="e")
         twitch_campaigns = ttk.Frame(campaigns_body)
         kick_campaigns = ttk.Frame(campaigns_body)
         self.campaign_tabs.add(
@@ -4765,7 +4999,7 @@ class GUIManager:
         reload_bar = ttk.Frame(settings_page, style="Panel.TFrame", padding=(18, 12))
         reload_bar.grid(column=1, row=1, columnspan=2, sticky="ew", padx=(7, 0), pady=(12, 0))
         reload_bar.columnconfigure(0, weight=1)
-        reload_label = ttk.Label(
+        self._reload_label = reload_label = ttk.Label(
             reload_bar,
             text=plain(_("gui", "settings", "reload_text")),
             style="PanelMuted.TLabel",
@@ -4773,14 +5007,17 @@ class GUIManager:
         )
         reload_label.grid(column=0, row=0, sticky="w")
         follow_width(reload_label, reload_bar, margin=200)
-        ttk.Button(
+        settings_reload = ttk.Button(
             reload_bar,
             text=_("gui", "settings", "reload"),
-            image=self.icons.get("refresh", "panel"),  # type: ignore[arg-type]
+            image=self.icons.get("refresh"),  # type: ignore[arg-type]
             compound="left",
-            style="Accent.TButton",
             command=self.reload,
-        ).grid(column=1, row=0, sticky="e", padx=(12, 0))
+        )
+        settings_reload.grid(column=1, row=0, sticky="e", padx=(12, 0))
+        # list and mode edits wait for Reload: the buttons light up while some do
+        self._reload_buttons = (campaigns_reload, settings_reload)
+        self._pending_changes = 0
         self.settings = SettingsPanel(
             self, app_column.body, twitch_column.body  # type: ignore[attr-defined]
         )
@@ -4920,9 +5157,12 @@ class GUIManager:
         tasks = [asyncio.ensure_future(coro), asyncio.ensure_future(self._close_requested.wait())]
         done: set[asyncio.Task[Any]]
         pending: set[asyncio.Task[Any]]
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # NOTE: asyncio.wait leaves the tasks running, even if it's cancelled itself
+            for task in tasks:
+                task.cancel()
         if self._close_requested.is_set():
             raise ExitRequest()
         return await next(iter(done))
@@ -5039,6 +5279,33 @@ class GUIManager:
         self.mining_resumed("kick")
         self._twitch.change_state(State.INVENTORY_FETCH)
         self._twitch.kick.reload()
+        self._pending_changes = 0
+        self._update_reload()
+
+    def setting_changed(self) -> None:
+        """
+        A setting the miners only pick up on Reload was changed (a priority or exclude
+        list, the priority mode, an advanced option): count it on the reload bar.
+        """
+        self._pending_changes += 1
+        self._update_reload()
+
+    def _update_reload(self) -> None:
+        pending = self._pending_changes
+        if pending == 0:
+            text = plain(_("gui", "settings", "reload_text"))
+        elif pending == 1:
+            text = _("gui", "settings", "pending_one")
+        else:
+            text = _("gui", "settings", "pending_many").format(count=pending)
+        self._reload_label.configure(
+            text=text, style="Panel.TLabel" if pending else "PanelMuted.TLabel"
+        )
+        for button in self._reload_buttons:
+            button.configure(
+                style="Accent.TButton" if pending else "TButton",
+                image=self.icons.get("refresh", "panel" if pending else "ink"),
+            )
 
     def mining_resumed(self, platform: str) -> None:
         self._idle_logged[platform] = None
@@ -5189,7 +5456,7 @@ class GUIManager:
                 platform="twitch",
                 urgent=True,
             )
-            self.twitch_card.set_chip("error")
+            self.twitch_card.set_chip("error", problem=_("gui", "card", "retrying"))
         elif message in (_("status", "no_campaign"), _("status", "no_channel")):
             self.alerts.show(
                 "twitch_idle",

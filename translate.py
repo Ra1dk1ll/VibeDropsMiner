@@ -51,6 +51,7 @@ class BrowserMessages(TypedDict):
     no_token: str
     closed_window: str
     not_found: str
+    failed: str
 
 
 class LoginMessages(TypedDict):
@@ -205,6 +206,7 @@ class GUISettingsGeneral(TypedDict):
     dark_mode: str
     priority_mode: str
     proxy: str
+    proxy_invalid: str
     twitch_enabled: str
     cross_priority: str
 
@@ -234,6 +236,8 @@ class GUISettings(TypedDict):
     exclude: str
     reload: str
     reload_text: str
+    pending_one: str
+    pending_many: str
 
 
 class GUIHelpLinks(TypedDict):
@@ -242,18 +246,12 @@ class GUIHelpLinks(TypedDict):
     campaigns: str
 
 
-class GUIHelpInvalidate(TypedDict):
-    button: str
-    text: str
-
-
 class GUIHelp(TypedDict):
     links: GUIHelpLinks
     how_it_works: str
     how_it_works_text: str
     getting_started: str
     getting_started_text: str
-    invalidate: GUIHelpInvalidate
 
 
 class GUIKickHeadings(TypedDict):
@@ -311,12 +309,23 @@ class GUIKick(TypedDict):
     skip_badges_emotes: str
 
 
+class GUIAccount(TypedDict):
+    name: str
+    status_id: str
+    logout: str
+    cancel: str
+    logout_twitch: str
+    logout_kick: str
+
+
 class GUICard(TypedDict):
     account: str
     account_id: str
     left: str
     nothing: str
     nothing_hint: str
+    retrying: str
+    waiting_login: str
     campaign_line: str
     score: str
     drops: str
@@ -340,6 +349,8 @@ class GUIChip(TypedDict):
 
 class GUIAlerts(TypedDict):
     twitch_login: str
+    twitch_login_browser: str
+    logged_in_check: str
     twitch_connection: str
     twitch_link: str
     twitch_idle: str
@@ -359,10 +370,12 @@ class GUIAlerts(TypedDict):
     add_twitch: str
     suggest_title: str
     games_more: str
+    fewer: str
 
 
 class GUIMessages(TypedDict):
     output: str
+    account: GUIAccount
     card: GUICard
     chip: GUIChip
     alerts: GUIAlerts
@@ -409,7 +422,8 @@ default_translation: Translation = {
         "browser": {
             "startup": "Opening the browser...",
             "login_to_complete": (
-                "Complete the login procedure manually by pressing the Login button again."
+                "Log in to Twitch in the browser window that opened. "
+                "The miner carries on by itself once you're logged in."
             ),
             "no_token": "No authorization token could be found.",
             "closed_window": (
@@ -418,6 +432,10 @@ default_translation: Translation = {
             "not_found": (
                 "No compatible browser could be found. "
                 "Please install a compatible browser (Chrome, Edge, or Brave) and try again."
+            ),
+            "failed": (
+                "The login browser didn't open, or stopped responding. "
+                "Press Log in to try again."
             ),
         },
         "error_code": "Login error code: {error_code}",
@@ -474,12 +492,22 @@ default_translation: Translation = {
     },
     "gui": {
         "output": "Activity",
+        "account": {
+            "name": "Account",
+            "status_id": "{status} (ID {user_id})",
+            "logout": "Log out",
+            "cancel": "Cancel",
+            "logout_twitch": "Log out of Twitch? Twitch stops mining until you log in again.",
+            "logout_kick": "Log out of Kick? Kick stops mining until you log in again.",
+        },
         "card": {
             "account": "Account: {status}",
             "account_id": "Account: {status} (ID {user_id})",
             "left": "left on this drop",
             "nothing": "Not mining yet",
             "nothing_hint": "A drop shows up here once a channel is being watched.",
+            "retrying": "Can't reach Twitch, retrying",
+            "waiting_login": "Waiting for you to log in",
             "campaign_line": "Campaign: {claimed} of {total} drops claimed, {time} to finish",
             "score": "claimed",
             "drops": "Drops in this campaign",
@@ -501,6 +529,10 @@ default_translation: Translation = {
         },
         "alerts": {
             "twitch_login": "Twitch needs you to log in before it can mine.",
+            "twitch_login_browser": (
+                "Finish logging in to Twitch in the browser window that opened."
+            ),
+            "logged_in_check": "I've logged in",
             "twitch_connection": (
                 "Twitch can't be reached right now. The miner keeps retrying, "
                 "the details are in Activity."
@@ -542,6 +574,7 @@ default_translation: Translation = {
             "add_twitch": "Add to Twitch list",
             "suggest_title": "Drops on {platform} too",
             "games_more": "{games} and {amount} more",
+            "fewer": "Show fewer",
         },
         "status": {
             "name": "Status",
@@ -583,7 +616,7 @@ default_translation: Translation = {
             "username": "Username",
             "password": "Password",
             "twofa_code": "2FA code (optional)",
-            "button": "Login",
+            "button": "Log in",
         },
         "websocket": {
             "name": "Websocket Status",
@@ -670,6 +703,10 @@ default_translation: Translation = {
                 "dark_mode": "Dark mode: ",
                 "priority_mode": "Priority mode: ",
                 "proxy": "Proxy (requires restart):",
+                "proxy_invalid": (
+                    "That isn't a proxy address: it should look like "
+                    "http://127.0.0.1:8080. Not saved."
+                ),
                 "twitch_enabled": "Twitch mining: ",
                 "cross_priority": "Tell me about drops for my priority games on the other platform",
             },
@@ -694,6 +731,8 @@ default_translation: Translation = {
             "exclude": "Exclude",
             "reload": "Reload",
             "reload_text": "Most changes require a reload to take an immediate effect: ",
+            "pending_one": "1 change isn't applied yet. Press Reload to apply it.",
+            "pending_many": "{count} changes aren't applied yet. Press Reload to apply them.",
         },
         "kick": {
             "account": "Kick Account",
@@ -701,7 +740,7 @@ default_translation: Translation = {
             "logged_in": "Logged in as: {user}",
             "logged_out": "Not logged in",
             "logging_in": "Logging in...",
-            "login_browser": "Login with browser",
+            "login_browser": "Log in",
             "logout": "Log out",
             "token_label": "Or paste your kick.com 'session_token' cookie:",
             "token_use": "Use token",
@@ -737,7 +776,7 @@ default_translation: Translation = {
             "fetching": "Fetching campaigns...",
             "gathering": "Looking for a channel...",
             "login_required": "Login required",
-            "error": "Error - see the output",
+            "error": "Error - details in Activity below",
             "links": "Links:",
             "drops_link": "Kick drops page (campaigns, account connections)",
             "app_settings_note": (
@@ -785,10 +824,6 @@ default_translation: Translation = {
                 "the \"Priority mode\", requires you to press on \"Reload\" "
                 "for the changes to take an effect."
             ),
-            "invalidate": {
-                "button": "Invalidate",
-                "text": "Invalidate the authentication token (log out):",
-            },
         },
     },
 }
