@@ -309,19 +309,12 @@ jobs:
 
   update_releases_page:
     name: Upload builds to Releases
-    # The macOS build is included if there is one, but the others are published without it too.
-    # NOTE: always() is what lets this run after a failed or cancelled macOS job
-    if: >-
-      always()
-      && github.event_name != 'pull_request'
-      && needs.windows.result == 'success'
-      && needs.linux-pyinstaller.result == 'success'
-      && needs.linux-appimage.result == 'success'
+    if: github.event_name != 'pull_request'
+    # NOTE: This doesn't wait for the macOS build, which is added by its own job below
     needs:
       - windows
       - linux-pyinstaller
       - linux-appimage
-      - macos
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -365,3 +358,30 @@ jobs:
           prerelease: true
           removeArtifacts: true
           tag: dev-build
+
+  add_macos_to_release:
+    name: Add the macOS build to Releases
+    if: github.event_name != 'pull_request'
+    needs:
+      - macos
+      - update_releases_page
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download the macOS build
+        uses: actions/download-artifact@v4
+        with:
+          name: VibeDropsMiner.MacOS
+
+      - name: Add it to the dev build release
+        run: |
+          # a newer commit may have replaced the release while this one waited for a runner
+          if gh release view dev-build --repo "$GITHUB_REPOSITORY" --json body --jq .body | grep -qF "$GITHUB_SHA"; then
+            gh release upload dev-build VibeDropsMiner.MacOS.zip --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            echo "The release is from a different commit; not adding this build to it"
+          fi
+        env:
+          GITHUB_TOKEN: ${{github.token}}
